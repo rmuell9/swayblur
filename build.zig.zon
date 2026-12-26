@@ -1,0 +1,14 @@
+.{
+    .name = .swayblur,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x65f969911fa7499a,
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "gtk",
+        "README.md",
+    },
+}
