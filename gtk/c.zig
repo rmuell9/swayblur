@@ -21,6 +21,8 @@ pub const Bytes = opaque {};
 pub const FrameClock = opaque {};
 pub const Display = opaque {};
 pub const Surface = opaque {};
+pub const Monitor = opaque {};
+pub const EventController = opaque {};
 
 pub const graphene_rect_t = extern struct {
     x: f32,
@@ -35,6 +37,7 @@ pub const memory_r8g8b8: c_uint = 7;
 pub const TickCallback = *const fn (widget: *Widget, clock: *FrameClock, data: gpointer) callconv(.c) gboolean;
 pub const SourceFunc = *const fn (data: gpointer) callconv(.c) gboolean;
 pub const DestroyNotify = *const fn (data: gpointer) callconv(.c) void;
+pub const Callback = *const fn () callconv(.c) void;
 
 /// Any GtkWidget pointer, from whichever bindings the host uses.
 pub fn widget(pointer: anytype) *Widget {
@@ -42,6 +45,7 @@ pub fn widget(pointer: anytype) *Widget {
 }
 
 pub extern fn g_object_unref(object: *anyopaque) void;
+pub extern fn g_object_ref(object: *anyopaque) *anyopaque;
 pub extern fn g_bytes_new(data: ?*const anyopaque, size: gsize) *Bytes;
 pub extern fn g_bytes_unref(bytes: *Bytes) void;
 pub extern fn g_get_monotonic_time() i64;
@@ -49,11 +53,25 @@ pub extern fn g_timeout_add(interval: guint, function: SourceFunc, data: gpointe
 pub extern fn g_idle_add(function: SourceFunc, data: gpointer) guint;
 pub extern fn g_source_remove(tag: guint) gboolean;
 pub extern fn g_type_check_instance_is_a(instance: *anyopaque, iface_type: GType) gboolean;
+pub extern fn g_signal_connect_data(
+    instance: *anyopaque,
+    signal: [*:0]const u8,
+    handler: Callback,
+    data: gpointer,
+    destroy: ?*const anyopaque,
+    flags: c_uint,
+) c_ulong;
+
+pub fn connect(instance: *anyopaque, signal: [*:0]const u8, handler: anytype, data: gpointer) void {
+    _ = g_signal_connect_data(instance, signal, @ptrCast(handler), data, null, 0);
+}
 
 pub extern fn gdk_display_get_default() ?*Display;
 pub extern fn gdk_wayland_display_get_type() GType;
 pub extern fn gdk_wayland_display_get_wl_display(display: *Display) ?*wl.Display;
 pub extern fn gdk_wayland_surface_get_wl_surface(surface: *Surface) ?*wl.Surface;
+pub extern fn gdk_display_get_monitor_at_surface(display: *Display, surface: *Surface) ?*Monitor;
+pub extern fn gdk_monitor_get_refresh_rate(monitor: *Monitor) c_int;
 pub extern fn gdk_memory_texture_new(
     width: c_int,
     height: c_int,
@@ -86,6 +104,11 @@ pub extern fn gtk_widget_set_can_target(target: *Widget, can_target: gboolean) v
 pub extern fn gtk_widget_get_native(target: *Widget) ?*Widget;
 pub extern fn gtk_widget_compute_bounds(target: *Widget, relative: *Widget, bounds: *graphene_rect_t) gboolean;
 pub extern fn gtk_native_get_surface_transform(native: *Widget, x: *f64, y: *f64) void;
+pub extern fn gtk_native_get_surface(native: *Widget) ?*Surface;
+pub extern fn gtk_event_controller_motion_new() *EventController;
+pub extern fn gtk_widget_add_controller(target: *Widget, controller: *EventController) void;
+pub extern fn gtk_widget_remove_controller(target: *Widget, controller: *EventController) void;
+pub extern fn gtk_event_controller_get_widget(controller: *EventController) ?*Widget;
 pub extern fn gtk_widget_add_tick_callback(
     target: *Widget,
     callback: TickCallback,

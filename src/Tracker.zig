@@ -5,6 +5,11 @@
 //! invisible. After that only a narrow band around the window is captured
 //! again, and the part the window hides is guessed from the change along its
 //! edges, so the window never sees itself in its own background.
+//!
+//! The whole output is blurred, not only what lies behind the window, so a
+//! window that is dragged is followed by moving the blur, without a capture:
+//! each step that finds the window moved hands back only where it is now.
+//! Once it stops, the band around it and the spot it left are captured again.
 
 const std = @import("std");
 const blur = @import("blur.zig");
@@ -19,11 +24,14 @@ const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.swayblur);
 
 pub const shrink_factor = 4;
-pub const blur_margin = blur.spread + 2;
 // The panel sits 28px or more inside the window, so a narrow live band covers most of the blur's reach.
 const capture_margin = 8;
 const settle_captures = 3;
-const idle_skips = 2;
+// A still window's band is captured at most this often, however often the window is looked for.
+const capture_ms = 100;
+const idle_capture_ms = 1200;
+// A dragged window can sit still between two looks; it has stopped once it sits this long.
+const settle_ms = 50;
 const appear_tries = 100;
 const appear_interval_ms = 10;
 const leave_tries = 30;
@@ -32,9 +40,12 @@ const redraw_wait_ms = 250;
 const redraw_level = 8;
 
 /// A blurred patch of the screen, packed as 8-bit RGB, `width * height * 3`
-/// bytes, to be stretched over `area`, which is in the window's coordinates.
+/// bytes, to be stretched over `area`: the whole output the window is on, in
+/// sway's layout coordinates, the same as `window`.
 pub const Blurred = struct {
     area: box.Box,
+    /// Where the window was when the patch was blurred.
+    window: box.Box,
     width: usize,
     height: usize,
     bytes: []u8,
@@ -45,6 +56,10 @@ pub const Blurred = struct {
 pub const Outcome = union(enum) {
     failed: struct { starting: bool },
     unchanged,
+    /// The window is moving, or changing size, over the same output, and is
+    /// at this rectangle in sway's layout coordinates; the last blur still
+    /// holds. It is handed back until the window has stopped.
+    moved: box.Box,
     blurred: Blurred,
 
     pub fn deinit(self: Outcome, gpa: Allocator) void {
@@ -95,9 +110,15 @@ display: ?*wl.Display = null,
 shot: ?*capture.Capture = null,
 screen: ?Screen = null,
 reference: ?blur.Image = null,
-window: box.Box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+/// Where the window was at the last capture: the part of `reference` it hid.
+window: box.Box = nowhere,
+/// Where the window was at the last step.
+seen: box.Box = nowhere,
+moved_at: i64 = 0,
+captured_at: i64 = 0,
 still: u8 = 0,
-skipped: u8 = 0,
+
+const nowhere: box.Box = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
 
 /// `socket` is sway's IPC socket, `$SWAYSOCK`, and must outlive the tracker.
 pub fn create(gpa: Allocator, io: std.Io, socket: []const u8, identity: sway.Identity) ?*Tracker {
@@ -122,23 +143,48 @@ pub fn step(self: *Tracker) Outcome {
         .found => |found| found,
     };
 
-    // A still screen is captured less often; a move is still seen at once.
-    const moved = !std.meta.eql(spot.window, self.window);
-    if (!moved and self.still >= settle_captures and self.skipped < idle_skips) {
-        self.skipped += 1;
-        return .unchanged;
+    // A capture now would catch the window halfway, and the blur already reaches where it went.
+    const time = self.now();
+    if (self.follows(spot)) {
+        self.seen = spot.window;
+        self.moved_at = time;
+        self.still = 0;
+        return .{ .moved = spot.window };
     }
-    self.skipped = 0;
+    const settled = std.meta.eql(spot.window, self.window);
+    if (!settled and self.over(spot) and time - self.moved_at < settle_ms) return .{ .moved = spot.window };
+
+    // A still screen is captured less often; a window that stopped is captured at once.
+    if (settled) {
+        const wait: i64 = if (self.still >= settle_captures) idle_capture_ms else capture_ms;
+        if (time - self.captured_at < wait) return .unchanged;
+    }
 
     const outcome = self.track(spot, false);
     self.still = if (outcome == .unchanged) self.still +| 1 else 0;
     return outcome;
 }
 
+/// Whether the window moved since the last step without leaving its output.
+fn follows(self: *const Tracker, spot: Spot) bool {
+    return !std.meta.eql(spot.window, self.seen) and self.over(spot);
+}
+
+/// Whether the window is over the output that was blurred.
+fn over(self: *const Tracker, spot: Spot) bool {
+    const screen = self.screen orelse return false;
+    return std.mem.eql(u8, screen.named.name(), spot.output.name());
+}
+
+fn now(self: *const Tracker) i64 {
+    return std.Io.Clock.awake.now(self.io).toMilliseconds();
+}
+
 fn forget(self: *Tracker) void {
     if (self.reference) |found| found.deinit(self.gpa);
     self.reference = null;
     self.screen = null;
+    self.window = nowhere;
 }
 
 // Runs while the panel is still invisible, so this capture is the only clean one.
@@ -315,8 +361,9 @@ fn track(self: *Tracker, spot: Spot, fresh: bool) Outcome {
     const screen = self.screen.?;
     const reference = self.reference.?;
 
+    // A window that moved left behind a spot whose blur was only guessed, which can be seen now.
     const hole = blocksOf(screen, reference, spot.window, 0);
-    const span = blocksOf(screen, reference, spot.window, capture_margin);
+    const span = blocksOf(screen, reference, spot.window.unite(self.window), capture_margin);
     if (span.width == 0 or span.height == 0) return failed;
     const area = logicalOf(screen, span);
 
@@ -331,17 +378,20 @@ fn track(self: *Tracker, spot: Spot, fresh: bool) Outcome {
 
     const changed = blur.mend(self.gpa, reference, current, .{ span.x, span.y }, hole, hole_kind) catch
         return failed;
-    const moved = !std.meta.eql(spot.window, self.window);
     self.window = spot.window;
-    if (!changed and !moved and !fresh and hole_kind == .known) return .unchanged;
+    self.seen = spot.window;
+    self.captured_at = self.now();
+    // The blur covers the whole output, so a window that only moved needs no new one.
+    if (!changed and !fresh and hole_kind == .known) return .unchanged;
 
     return self.blurred(screen, spot.window, fresh) orelse failed;
 }
 
 fn blurred(self: *Tracker, screen: Screen, window: box.Box, fresh: bool) ?Outcome {
-    const span = patchOf(screen, self.reference.?, window);
-    const area = logicalOf(screen, span);
-    const patch = blur.crop(self.gpa, self.reference.?, span) catch return null;
+    const reference = self.reference.?;
+    const whole: blur.Span = .{ .x = 0, .y = 0, .width = reference.width, .height = reference.height };
+    const area = logicalOf(screen, whole);
+    const patch = blur.crop(self.gpa, reference, whole) catch return null;
     defer patch.deinit(self.gpa);
     blur.blur(self.gpa, patch) catch return null;
 
@@ -349,11 +399,12 @@ fn blurred(self: *Tracker, screen: Screen, window: box.Box, fresh: bool) ?Outcom
     blur.pack(patch, bytes);
     return .{ .blurred = .{
         .area = .{
-            .x = screen.named.rect.x + area.x - window.x,
-            .y = screen.named.rect.y + area.y - window.y,
+            .x = screen.named.rect.x + area.x,
+            .y = screen.named.rect.y + area.y,
             .width = area.width,
             .height = area.height,
         },
+        .window = window,
         .width = patch.width,
         .height = patch.height,
         .bytes = bytes,
@@ -384,14 +435,6 @@ fn blocksOf(screen: Screen, reference: blur.Image, window: box.Box, margin: usiz
     const x1 = clampBlock(@ceil(right) + extra, reference.width);
     const y1 = clampBlock(@ceil(bottom) + extra, reference.height);
     return .{ .x = x0, .y = y0, .width = x1 -| x0, .height = y1 -| y0 };
-}
-
-// Sway keeps a floating window's top edge as it grows, so reaching the output's
-// bottom leaves the room the deck expands into already blurred.
-fn patchOf(screen: Screen, reference: blur.Image, window: box.Box) blur.Span {
-    var span = blocksOf(screen, reference, window, blur_margin);
-    span.height = reference.height -| span.y;
-    return span;
 }
 
 fn clampBlock(value: f64, limit: usize) usize {
@@ -433,23 +476,51 @@ fn frameOf(frame: capture.Frame, transform: wl.Transform) ?blur.Frame {
 
 const testing = std.testing;
 
-test "the blurred patch reaches the output's bottom so a growing window stays covered" {
+test "the blur covers the whole output, so a window moved or grown over it stays covered" {
+    const gpa = testing.allocator;
+    const values = try gpa.alloc(f32, 400 * 225 * 3);
+    @memset(values, 128);
+
+    const tracker = Tracker.create(gpa, testing.io, "", .{ .app_id = "test" }).?;
+    defer tracker.destroy();
+    tracker.reference = .{ .width = 400, .height = 225, .values = values };
     const screen: Screen = .{
-        .named = .of("DP-1", .{ .x = 0, .y = 0, .width = 1600, .height = 900 }),
+        .named = .of("DP-2", .{ .x = 1920, .y = 0, .width = 1600, .height = 900 }),
         .output = undefined,
         .transform = .normal,
         .factor = 4,
         .block = .{ 4, 4 },
     };
-    var none: [0]f32 = .{};
-    const reference: blur.Image = .{ .width = 400, .height = 225, .values = &none };
-    const window: box.Box = .{ .x = 400, .y = 200, .width = 720, .height = 80 };
+    const window: box.Box = .{ .x = 2320, .y = 200, .width = 720, .height = 80 };
 
-    const span = patchOf(screen, reference, window);
-    try testing.expectEqual(100 - blur_margin, span.x);
-    try testing.expectEqual(180 + 2 * blur_margin, span.width);
-    try testing.expectEqual(50 - blur_margin, span.y);
-    try testing.expectEqual(reference.height, span.y + span.height);
+    const outcome = tracker.blurred(screen, window, true).?;
+    defer outcome.deinit(gpa);
+    const found = outcome.blurred;
+    try testing.expectEqual(screen.named.rect, found.area);
+    try testing.expectEqual(window, found.window);
+    try testing.expectEqual(400, found.width);
+    try testing.expectEqual(225, found.height);
+    try testing.expectEqual(400 * 225 * 3, found.bytes.len);
+    try testing.expectEqual(128, found.bytes[found.bytes.len / 2]);
+}
+
+test "a move over the same output is followed without a capture, and one onto another is not" {
+    const tracker = Tracker.create(testing.allocator, testing.io, "", .{ .app_id = "test" }).?;
+    defer tracker.destroy();
+    const window: box.Box = .{ .x = 100, .y = 100, .width = 400, .height = 300 };
+    const output: Named = .of("DP-1", .{ .x = 0, .y = 0, .width = 1600, .height = 900 });
+
+    try testing.expect(!tracker.follows(.{ .window = window, .output = output }));
+    tracker.screen = .{ .named = output, .output = undefined, .transform = .normal, .factor = 4, .block = .{ 4, 4 } };
+    tracker.seen = window;
+
+    try testing.expect(!tracker.follows(.{ .window = window, .output = output }));
+    var moved = window;
+    moved.x += 3;
+    try testing.expect(tracker.follows(.{ .window = moved, .output = output }));
+    moved.height += 40;
+    try testing.expect(tracker.follows(.{ .window = moved, .output = output }));
+    try testing.expect(!tracker.follows(.{ .window = moved, .output = .of("HDMI-A-1", output.rect) }));
 }
 
 /// Turns a captured buffer upright the way a screenshot composes it with cairo:

@@ -5,6 +5,12 @@
 //! the panel is kept all but invisible, since the first capture must not see
 //! the window. Once nothing changes the screen is looked at less often.
 //!
+//! A window that moves is looked for twice a frame until it stops, and each
+//! move only shifts the blur, so the background keeps up with a drag. Sway
+//! takes the pointer from a window it starts to drag, so for a while after
+//! the pointer leaves the panel the window is looked for often enough to
+//! catch a drag as it begins.
+//!
 //! The host creates it before the window is realized, calls `layout` from its
 //! surface's "layout" signal and `destroy` when the window goes. Should the
 //! blur fail to start, the backdrop is dropped, the panel shown plain, and the
@@ -26,6 +32,12 @@ const log = std.log.scoped(.swayblur);
 pub const waiting_opacity = 0.01;
 const refresh_fast_ms = 100;
 const refresh_idle_ms = 400;
+// Half a frame: at 60Hz the blur trails a drag by a frame or less.
+const follow_longest_ms = 8;
+const follow_shortest_ms = 3;
+const watch_ms = 25;
+const watch_away_us = 1500 * std.time.us_per_ms;
+const watch_moved_us = 300 * std.time.us_per_ms;
 
 pub const Options = struct {
     identity: swayblur.sway.Identity,
@@ -114,6 +126,13 @@ tracker: ?*Tracker = null,
 blurring: ?runner_mod.Runner(Blurring) = null,
 refreshing: bool = false,
 quiet: u4 = 0,
+motion: ?*c.EventController = null,
+/// The last step found the window moved.
+moving: bool = false,
+/// The pointer left the panel, as it does when sway starts a drag.
+away: bool = false,
+/// Until then, on the monotonic clock, a still window is looked for often.
+watch_until: i64 = 0,
 layout_height: c_int = 0,
 suspended: bool = false,
 closing: bool = false,
@@ -155,11 +174,23 @@ fn make(gpa: Allocator, io: std.Io, socket: []const u8, options: Options, panel:
     c.gtk_overlay_add_overlay(panel, picture);
     c.gtk_widget_insert_after(picture, panel, null);
     c.gtk_widget_set_opacity(panel, waiting_opacity);
+
+    // Kept, so that `destroy` finds it whether or not the panel went first.
+    const motion = c.gtk_event_controller_motion_new();
+    _ = c.g_object_ref(motion);
+    c.connect(motion, "enter", &onEnter, self);
+    c.connect(motion, "leave", &onLeave, self);
+    c.gtk_widget_add_controller(panel, motion);
+    self.motion = motion;
     return self;
 }
 
 pub fn destroy(self: *Static) void {
     self.closing = true;
+    if (self.motion) |motion| {
+        if (c.gtk_event_controller_get_widget(motion)) |owner| c.gtk_widget_remove_controller(owner, motion);
+        c.g_object_unref(motion);
+    }
     if (self.blurring) |*runner| runner.stop();
     if (self.tracker) |tracker| tracker.destroy();
     if (self.live) self.backdrop.release();
@@ -176,7 +207,29 @@ pub fn layout(self: *Static, height: c_int) void {
     if (self.closing or !self.live or height == self.layout_height) return;
     self.layout_height = height;
     self.quiet = 0;
+    self.hurry();
+}
+
+fn hurry(self: *Static) void {
+    if (self.closing or !self.live) return;
     if (self.blurring) |*runner| if (runner.pending != 0) runner.after(self, 0);
+}
+
+fn watch(self: *Static, length_us: i64) void {
+    self.watch_until = @max(self.watch_until, c.g_get_monotonic_time() + length_us);
+}
+
+fn onLeave(_: *c.EventController, data: c.gpointer) callconv(.c) void {
+    const self = staticFrom(data);
+    self.away = true;
+    self.watch(watch_away_us);
+    self.hurry();
+}
+
+fn onEnter(_: *c.EventController, _: f64, _: f64, data: c.gpointer) callconv(.c) void {
+    const self = staticFrom(data);
+    self.away = false;
+    self.watch_until = 0;
 }
 
 /// Stops looking at the screen while the window is hidden.
@@ -225,6 +278,7 @@ fn arrived(self: *Static, outcome: Tracker.Outcome) void {
     self.refreshing = false;
     if (self.closing or !self.live) return;
     const found = &self.backdrop;
+    self.moving = outcome == .moved;
 
     switch (outcome) {
         .failed => |failure| {
@@ -234,6 +288,12 @@ fn arrived(self: *Static, outcome: Tracker.Outcome) void {
         .unchanged => {
             self.quiet +|= 1;
             if (found.fresh and !found.placed) self.place();
+        },
+        // The blur reaches over the whole output, so moving it is enough.
+        .moved => |window| {
+            self.quiet = 0;
+            self.watch(if (self.away) watch_away_us else watch_moved_us);
+            if (found.follow(window) and found.fresh and found.placed) self.place();
         },
         .blurred => |blurred| {
             self.quiet = 0;
@@ -255,9 +315,23 @@ fn scheduleRefresh(self: *Static) void {
     if (self.closing or self.suspended or !self.live) return;
     const runner = if (self.blurring) |*runner| runner else return;
     if (!self.backdrop.fresh) return self.tick();
+    if (self.moving) return runner.after(self, self.followInterval());
+    if (c.g_get_monotonic_time() < self.watch_until) return runner.after(self, watch_ms);
 
     const backoff = @as(c.guint, refresh_fast_ms) << @min(self.quiet, 4);
     runner.after(self, @min(backoff, refresh_idle_ms));
+}
+
+/// Half a frame of the monitor the window is on.
+fn followInterval(self: *Static) c.guint {
+    const native = c.gtk_widget_get_native(self.panel) orelse return follow_longest_ms;
+    const surface = c.gtk_native_get_surface(native) orelse return follow_longest_ms;
+    const display = c.gdk_display_get_default() orelse return follow_longest_ms;
+    const monitor = c.gdk_display_get_monitor_at_surface(display, surface) orelse return follow_longest_ms;
+    const millihertz = c.gdk_monitor_get_refresh_rate(monitor);
+    if (millihertz <= 0) return follow_longest_ms;
+    const half: c.guint = @intCast(@divTrunc(500 * std.time.ms_per_s, millihertz));
+    return std.math.clamp(half, follow_shortest_ms, follow_longest_ms);
 }
 
 fn place(self: *Static) void {
@@ -363,6 +437,7 @@ fn delivered(fresh: bool) Tracker.Outcome {
 fn deliveredWith(bytes: []u8, fresh: bool) Tracker.Outcome {
     return .{ .blurred = .{
         .area = .{ .x = -10, .y = -20, .width = 400, .height = 200 },
+        .window = .{ .x = 0, .y = 0, .width = 100, .height = 50 },
         .width = 4,
         .height = 2,
         .bytes = bytes,
@@ -461,6 +536,52 @@ test "a static blur result while the window is hidden schedules no refresh" {
     static.suspended = false;
     static.arrived(.unchanged);
     try testing.expect(static.blurring.?.pending != 0);
+}
+
+test "a move only shifts the blur, with no fade, and the window is looked for again within a frame" {
+    var fixture: Fixture = undefined;
+    try fixture.create();
+    defer fixture.destroy();
+    const static = fixture.static;
+    const found = &static.backdrop;
+
+    static.arrived(delivered(true));
+    const painted = c.gtk_picture_get_paintable(found.front.picture);
+    static.arrived(.{ .moved = .{ .x = 40, .y = 50, .width = 100, .height = 80 } });
+
+    try testing.expectEqual(painted, c.gtk_picture_get_paintable(found.front.picture));
+    try testing.expectEqual([2]i32{ 40, 50 }, found.window);
+    try testing.expectEqual(0, found.fading);
+    try testing.expect(static.moving);
+    try testing.expect(static.watch_until > c.g_get_monotonic_time());
+    try testing.expect(static.blurring.?.pending != 0);
+
+    static.arrived(.unchanged);
+    try testing.expect(!static.moving);
+}
+
+test "the pointer leaving the panel watches for a drag until it comes back" {
+    var fixture: Fixture = undefined;
+    try fixture.create();
+    defer fixture.destroy();
+    const static = fixture.static;
+
+    onLeave(undefined, static);
+    try testing.expect(static.away);
+    try testing.expect(static.watch_until - c.g_get_monotonic_time() > watch_moved_us);
+
+    onEnter(undefined, 0, 0, static);
+    try testing.expect(!static.away);
+    try testing.expectEqual(0, static.watch_until);
+}
+
+test "a static blur outlives its panel without touching it" {
+    var fixture: Fixture = undefined;
+    try fixture.create();
+
+    c.g_object_unref(fixture.panel);
+    try testing.expectEqual(null, c.gtk_event_controller_get_widget(fixture.static.motion.?));
+    fixture.static.destroy();
 }
 
 var traced: std.ArrayList(Event) = .empty;

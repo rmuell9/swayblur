@@ -1,5 +1,8 @@
 //! Two pictures of the blurred screen, one over the other, so a new blur fades
 //! in over what is on screen instead of replacing it at once.
+//!
+//! Each picture keeps where it lies on sway's layout, and is placed against
+//! where the window is now, so a window that moves only moves the pictures.
 
 const std = @import("std");
 const swayblur = @import("swayblur");
@@ -19,6 +22,7 @@ const fade_step_us = 16 * std.time.us_per_ms;
 
 const Layer = struct {
     picture: *c.Widget,
+    /// In sway's layout coordinates.
     area: Box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     width: usize = 0,
     height: usize = 0,
@@ -32,7 +36,8 @@ const Layer = struct {
     }
 
     fn fits(self: Layer, other: Layer) bool {
-        return self.width == other.width and self.height == other.height;
+        return self.width == other.width and self.height == other.height and
+            std.meta.eql(self.area, other.area);
     }
 
     fn take(self: *Layer, gpa: Allocator, area: Box, width: usize, height: usize, bytes: []const u8) bool {
@@ -64,6 +69,8 @@ const Layer = struct {
 gpa: Allocator,
 fresh: bool = false,
 placed: bool = false,
+/// Where the window is on sway's layout.
+window: [2]i32 = .{ 0, 0 },
 fixed: *c.Widget = undefined,
 back: Layer = undefined,
 front: Layer = undefined,
@@ -96,6 +103,7 @@ pub fn release(self: *Backdrop) void {
 /// Fades from what is on screen now to `blurred`, or swaps at once without `smooth`.
 pub fn show(self: *Backdrop, blurred: Blurred, smooth: bool) void {
     const gpa = self.gpa;
+    _ = self.follow(blurred.window);
     const now = c.g_get_monotonic_time();
     const since = now - self.shown_at;
     self.shown_at = now;
@@ -164,13 +172,29 @@ fn mix(back: []u8, front: []const u8, progress: f64) void {
     }
 }
 
+/// Takes the window to be at `window`, which `place` then puts the pictures
+/// against; false when it was there already.
+pub fn follow(self: *Backdrop, window: Box) bool {
+    const at: [2]i32 = .{ window.x, window.y };
+    if (std.meta.eql(at, self.window)) return false;
+    self.window = at;
+    return true;
+}
+
+/// `origin` is where the fixed sits on the window's surface.
 pub fn place(self: *Backdrop, origin_x: f64, origin_y: f64) void {
     for ([_]*const Layer{ &self.back, &self.front }) |layer| {
-        const x = @as(f64, @floatFromInt(layer.area.x)) - origin_x;
-        const y = @as(f64, @floatFromInt(layer.area.y)) - origin_y;
-        c.gtk_fixed_move(self.fixed, layer.picture, x, y);
+        const at = self.offsetOf(layer.*);
+        c.gtk_fixed_move(self.fixed, layer.picture, at[0] - origin_x, at[1] - origin_y);
     }
     self.placed = true;
+}
+
+fn offsetOf(self: *const Backdrop, layer: Layer) [2]f64 {
+    return .{
+        @floatFromInt(@as(i64, layer.area.x) - self.window[0]),
+        @floatFromInt(@as(i64, layer.area.y) - self.window[1]),
+    };
 }
 
 pub fn hide(self: *Backdrop) void {
@@ -179,6 +203,17 @@ pub fn hide(self: *Backdrop) void {
 }
 
 const testing = std.testing;
+
+test "a picture lies where its area is, against where the window is now" {
+    var backdrop: Backdrop = .{ .gpa = testing.allocator };
+    const layer: Layer = .{ .picture = undefined, .area = .{ .x = 1920, .y = 0, .width = 1600, .height = 900 } };
+
+    try testing.expect(backdrop.follow(.{ .x = 2320, .y = 200, .width = 720, .height = 80 }));
+    try testing.expectEqual([2]f64{ -400, -200 }, backdrop.offsetOf(layer));
+    try testing.expect(backdrop.follow(.{ .x = 2330, .y = 190, .width = 720, .height = 120 }));
+    try testing.expectEqual([2]f64{ -410, -190 }, backdrop.offsetOf(layer));
+    try testing.expect(!backdrop.follow(.{ .x = 2330, .y = 190, .width = 720, .height = 80 }));
+}
 
 test "a mix moves each byte toward the newer picture by the fade's progress" {
     var back = [_]u8{ 0, 100, 255, 10 };

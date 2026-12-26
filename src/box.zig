@@ -24,6 +24,21 @@ pub const Box = struct {
         return self.clip(other) != null;
     }
 
+    /// The smallest box holding both; an empty one adds nothing.
+    pub fn unite(self: Box, other: Box) Box {
+        if (other.empty()) return self;
+        if (self.empty()) return other;
+
+        const left = @min(self.x, other.x);
+        const top = @min(self.y, other.y);
+        return .{
+            .x = left,
+            .y = top,
+            .width = @max(self.x + self.width, other.x + other.width) - left,
+            .height = @max(self.y + self.height, other.y + other.height) - top,
+        };
+    }
+
     fn clip(self: Box, other: Box) ?Box {
         if (self.empty() or other.empty()) return null;
 
@@ -41,3 +56,16 @@ pub const Box = struct {
         return if (found.empty()) null else found;
     }
 };
+
+const testing = std.testing;
+
+test "a union holds both boxes, and an empty box adds nothing" {
+    const left: Box = .{ .x = 10, .y = 20, .width = 30, .height = 40 };
+    const right: Box = .{ .x = 100, .y = 5, .width = 10, .height = 10 };
+    const none: Box = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+
+    try testing.expectEqual(Box{ .x = 10, .y = 5, .width = 100, .height = 55 }, left.unite(right));
+    try testing.expectEqual(left.unite(right), right.unite(left));
+    try testing.expectEqual(left, left.unite(none));
+    try testing.expectEqual(left, none.unite(left));
+}
