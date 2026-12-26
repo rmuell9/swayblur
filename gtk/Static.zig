@@ -31,6 +31,18 @@ pub const Options = struct {
     identity: swayblur.sway.Identity,
     /// Names the setting that turned the blur on, in warnings.
     setting: []const u8 = "static_blur",
+    /// Told of each `Event`, for timing; `worker_began` and `worker_ended`
+    /// come from the worker thread.
+    trace: ?*const fn (event: Event) void = null,
+};
+
+pub const Event = enum {
+    worker_began,
+    worker_ended,
+    /// The first blur, taken while the window was invisible, arrived.
+    delivered,
+    /// The panel became fully opaque, with the blur behind it or without.
+    panel_shown,
 };
 
 /// What the blur needs from the process, gathered at startup.
@@ -60,8 +72,9 @@ pub const Hook = struct {
     call: *const fn (context: *anyopaque) void,
 };
 
+// The worker reads only `tracker` and `options`, which stay put while it runs.
 const Blurring = struct {
-    pub const Member = *Tracker;
+    pub const Member = *Static;
     pub const Work = void;
     pub const Result = Tracker.Outcome;
 
@@ -69,8 +82,10 @@ const Blurring = struct {
         staticFrom(owner).tick();
     }
 
-    pub fn produce(tracker: Member, _: Allocator, _: Work) Result {
-        return tracker.step();
+    pub fn produce(static: Member, _: Allocator, _: Work) Result {
+        static.emit(.worker_began);
+        defer static.emit(.worker_ended);
+        return static.tracker.?.step();
     }
 
     pub fn discard(_: Member, _: Allocator, _: Work) void {}
@@ -79,8 +94,8 @@ const Blurring = struct {
         result.deinit(gpa);
     }
 
-    pub fn accept(owner: *anyopaque, _: usize, tracker: Member, result: Result) void {
-        defer release(tracker, tracker.gpa, result);
+    pub fn accept(owner: *anyopaque, _: usize, static: Member, result: Result) void {
+        defer release(static, static.gpa, result);
         staticFrom(owner).arrived(result);
     }
 
@@ -184,20 +199,21 @@ pub fn reveal(self: *Static) void {
 }
 
 fn start(self: *Static) void {
-    self.tracker = Tracker.create(self.gpa, self.io, self.socket, self.options.identity) orelse {
+    const tracker = Tracker.create(self.gpa, self.io, self.socket, self.options.identity) orelse {
         log.warn("cannot start {s}: out of memory", .{self.options.setting});
         return self.drop();
     };
+    self.tracker = tracker;
     self.blurring = .{ .gpa = self.gpa, .io = self.io };
     self.tick();
 }
 
 fn tick(self: *Static) void {
     if (self.closing or self.suspended or self.refreshing or !self.live) return;
-    const tracker = self.tracker orelse return;
+    if (self.tracker == null) return;
     const runner = if (self.blurring) |*found| found else return;
 
-    if (runner.spawn(self, 0, tracker, runner.current(), {})) {
+    if (runner.spawn(self, 0, self, runner.current(), {})) {
         self.refreshing = true;
         return;
     }
@@ -221,7 +237,10 @@ fn arrived(self: *Static, outcome: Tracker.Outcome) void {
         },
         .blurred => |blurred| {
             self.quiet = 0;
-            if (blurred.fresh) found.fresh = true;
+            if (blurred.fresh) {
+                self.emit(.delivered);
+                found.fresh = true;
+            }
             // A result begun before the window was hidden saw a stale screen.
             if (found.fresh) {
                 found.show(blurred, !blurred.fresh);
@@ -257,7 +276,12 @@ fn drop(self: *Static) void {
 }
 
 fn showPanel(self: *Static) void {
+    self.emit(.panel_shown);
     c.gtk_widget_set_opacity(self.panel, 1);
+}
+
+fn emit(self: *const Static, event: Event) void {
+    if (self.options.trace) |trace| trace(event);
 }
 
 fn staticFrom(data: ?*anyopaque) *Static {
@@ -437,4 +461,24 @@ test "a static blur result while the window is hidden schedules no refresh" {
     static.suspended = false;
     static.arrived(.unchanged);
     try testing.expect(static.blurring.?.pending != 0);
+}
+
+var traced: std.ArrayList(Event) = .empty;
+
+fn record(event: Event) void {
+    traced.append(testing.allocator, event) catch {};
+}
+
+test "the trace hears of the first blur and of the panel being shown, as sysdeck's benchmark marks did" {
+    var fixture: Fixture = undefined;
+    try fixture.create();
+    defer fixture.destroy();
+    defer traced.clearAndFree(testing.allocator);
+    fixture.static.options.trace = &record;
+
+    fixture.static.arrived(delivered(true));
+    fixture.static.arrived(.{ .failed = .{ .starting = true } });
+
+    // Placing needs a realized window, so only the drop shows the panel here.
+    try testing.expectEqualSlices(Event, &.{ .delivered, .panel_shown }, traced.items);
 }
