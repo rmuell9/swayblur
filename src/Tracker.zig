@@ -48,14 +48,15 @@ const redraw_wait_ms = 250;
 const redraw_level = 8;
 // A capture with the window hidden is asked for at most this often, and only
 // a few times in a row: a ground that keeps changing, as a moving wallpaper
-// does, is left alone until it has been still for a while.
+// does, is left alone until it has not changed for this long.
 const recapture_least_ms = 3 * std.time.ms_per_s;
 const recapture_streak_most = 3;
-const recapture_calm_ms = 60 * std.time.ms_per_s;
+const recapture_calm_ms = 10 * std.time.ms_per_s;
 // Sway tells of another workspace before it has drawn it.
 const workspace_draw_ms = 40;
-// Grounds kept, one per workspace and output.
-const grounds_kept = 8;
+// Grounds kept, one per output: sway shows the same wallpaper under every
+// workspace of an output, so one capture with the window hidden serves them all.
+const grounds_kept = 4;
 
 /// A blurred patch of the screen, packed as 8-bit RGB, `width * height * 3`
 /// bytes, to be stretched over `area`: the whole output the window is on, in
@@ -111,7 +112,9 @@ const Named = struct {
 
 const Screen = struct {
     named: Named,
-    output: *wl.Output,
+    /// The registry's name for the output; it is looked up again for each
+    /// capture, since an output unplugged is let go.
+    global: u32,
     transform: wl.Transform,
     factor: usize,
     block: [2]f64,
@@ -141,10 +144,9 @@ const View = struct {
     }
 };
 
-/// The ground of one workspace on one output.
+/// The ground of one output.
 const Kept = struct {
     output: Named,
-    workspace: Named,
     ground: scene.Ground,
 };
 
@@ -182,8 +184,13 @@ workspace_seen: Named = .{ .rect = nowhere },
 /// new wallpaper, so the next capture takes all of it.
 stale_far: bool = false,
 recaptures: Recaptures = .{},
+/// How many blocks of `unfillable_hole`, what the window hid, were still
+/// unknown after a capture with the window hidden: another would not fill them.
+unfillable: usize = 0,
+unfillable_hole: blur.Span = no_blocks,
 
 const nowhere: box.Box = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+const no_blocks: blur.Span = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
 
 /// `socket` is sway's IPC socket, `$SWAYSOCK`, and must outlive the tracker.
 pub fn create(gpa: Allocator, io: std.Io, socket: []const u8, identity: sway.Identity) ?*Tracker {
@@ -247,10 +254,31 @@ fn follows(self: *const Tracker, spot: Spot) bool {
     return moved and self.over(spot);
 }
 
-/// Whether the window is over the output that was blurred.
+/// Whether the window is over the output that was blurred, laid out as it was.
 fn over(self: *const Tracker, spot: Spot) bool {
     const screen = self.screen orelse return false;
-    return std.mem.eql(u8, screen.named.name(), spot.output.name());
+    return std.mem.eql(u8, screen.named.name(), spot.output.name()) and
+        std.meta.eql(screen.named.rect, spot.output.rect);
+}
+
+/// Whether the window is over the output that was blurred, and that output is
+/// still the one captured: not plugged in again, turned, rescaled or resized.
+fn holds(self: *Tracker, spot: Spot) bool {
+    const screen = self.screen orelse return false;
+    if (!self.over(spot)) return false;
+    const shot = self.shot orelse return false;
+    // Reads what the compositor told meanwhile, such as an output that went.
+    shot.poll();
+    return self.outputOf(screen) != null;
+}
+
+/// The screen's output as the compositor has it now; null once it went, came
+/// back as another, or turned.
+fn outputOf(self: *Tracker, screen: Screen) ?*wl.Output {
+    const shot = self.shot orelse return null;
+    const found = shot.outputNamed(screen.named.name()) orelse return null;
+    if (found.global != screen.global or found.transform != screen.transform) return null;
+    return found.output;
 }
 
 fn now(self: *const Tracker) i64 {
@@ -264,6 +292,8 @@ fn forget(self: *Tracker) void {
     self.kept = &.{};
     self.screen = null;
     self.window = nowhere;
+    self.unfillable = 0;
+    self.unfillable_hole = no_blocks;
 }
 
 // Runs while the panel is still invisible, so this capture is the only clean one.
@@ -271,7 +301,12 @@ fn start(self: *Tracker) Outcome {
     const failed: Outcome = .{ .failed = .{ .starting = true } };
     self.forget();
 
-    const output = self.focused() orelse return failed;
+    // The window's own output, where sway shows it already, as when it is
+    // captured again; a window still to be shown opens on the focused one.
+    const output = switch (self.inspect()) {
+        .found => |spot| spot.output,
+        .unreadable, .missing => self.focused() orelse return failed,
+    };
     // A deck this one replaces would darken the capture, so its part is taken again once it is gone.
     const replaced = self.closing(output.rect);
     if (!self.adopt(output)) return failed;
@@ -335,9 +370,14 @@ fn connect(self: *Tracker) ?*capture.Capture {
 
 fn adopt(self: *Tracker, named: Named) bool {
     const shot = self.connect() orelse return false;
-    const output = shot.outputNamed(named.name()) orelse {
-        log.warn("no Wayland output is named {s}, so the window has no blurred background", .{named.name()});
-        return false;
+    shot.poll();
+    const output = shot.outputNamed(named.name()) orelse blk: {
+        // An output just plugged in may not have told its name yet.
+        shot.settle();
+        break :blk shot.outputNamed(named.name()) orelse {
+            log.warn("no Wayland output is named {s}, so the window has no blurred background", .{named.name()});
+            return false;
+        };
     };
 
     const frame = shot.grab(output.output, false) orelse return false;
@@ -352,7 +392,7 @@ fn adopt(self: *Tracker, named: Named) bool {
     self.reference = shrunk;
     self.screen = .{
         .named = named,
-        .output = output.output,
+        .global = output.global,
         .transform = output.transform,
         .factor = factor,
         .block = .{
@@ -453,7 +493,8 @@ fn awaitRedraw(self: *Tracker, rect: box.Box) void {
 
     const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + redraw_wait_ms;
     while (std.Io.Clock.awake.now(self.io).toMilliseconds() < deadline) {
-        const frame = shot.grabArea(screen.output, area) orelse return;
+        const output = self.outputOf(screen) orelse return;
+        const frame = shot.grabArea(output, area) orelse return;
         const current = blk: {
             defer frame.release();
             break :blk shrinkFrame(self.gpa, frame, screen.transform, screen.factor, null) orelse return;
@@ -471,11 +512,12 @@ fn track(self: *Tracker, spot: Spot, fresh: bool) Outcome {
     const failed: Outcome = .{ .failed = .{ .starting = fresh } };
 
     var hole_kind: blur.Hole = .known;
-    const same = if (self.screen) |*screen| std.mem.eql(u8, screen.named.name(), spot.output.name()) else false;
+    const same = self.holds(spot);
     if (!same) {
-        // The window already covers part of this output, so that part is guessed from around it.
         if (!self.adopt(spot.output)) return failed;
-        hole_kind = .unknown;
+        // A window already shown covers part of this output, so that part is
+        // guessed from around it; one still invisible hides nothing.
+        if (!fresh) hole_kind = .unknown;
     }
     const screen = self.screen.?;
     const reference = self.reference.?;
@@ -493,7 +535,8 @@ fn track(self: *Tracker, spot: Spot, fresh: bool) Outcome {
     const area = logicalOf(screen, span);
 
     const shot = self.shot orelse return failed;
-    const frame = shot.grabArea(screen.output, area) orelse return failed;
+    const output = self.outputOf(screen) orelse return failed;
+    const frame = shot.grabArea(output, area) orelse return failed;
     const current = blk: {
         defer frame.release();
         const skip: blur.Span = .{ .x = hole.x -| span.x, .y = hole.y -| span.y, .width = hole.width, .height = hole.height };
@@ -544,7 +587,7 @@ fn compose(self: *Tracker, spot: Spot, screen: Screen, span: blur.Span, hole: bl
     windows.append(scratch, relative(spot.window, origin)) catch return null;
     for (spot.views) |view| windows.append(scratch, relative(view.rect, origin)) catch return null;
 
-    const ground = self.groundOf(screen, spot.workspace);
+    const ground = self.groundOf(screen);
     var replaced = false;
     if (ground) |found| {
         const everything: blur.Span = .{ .x = 0, .y = 0, .width = reference.width, .height = reference.height };
@@ -584,27 +627,44 @@ fn compose(self: *Tracker, spot: Spot, screen: Screen, span: blur.Span, hole: bl
     for (watched.items) |watch| watch.again();
     shot.sweep();
 
-    // A tenth of what the window hides is ground out of sight: worth a look with the window hidden.
-    const hidden_blocks = hole.width * hole.height;
-    const out_of_sight = filled.unknown > 0 and (replaced or filled.unknown * 10 >= hidden_blocks);
-    return .{ .changed = filled.changed, .recapture = out_of_sight and !clean and self.mayRecapture() };
+    if (clean) {
+        self.unfillable = filled.unknown;
+        self.unfillable_hole = hole;
+    }
+    const unfillable = if (std.meta.eql(hole, self.unfillable_hole)) self.unfillable else 0;
+    const wanted = outOfSight(filled.unknown, unfillable, hole.width * hole.height, replaced);
+    return .{ .changed = filled.changed, .recapture = wanted and !clean and self.mayRecapture(replaced) };
 }
 
-fn mayRecapture(self: *Tracker) bool {
-    return self.recaptures.ask(self.now());
+/// Whether ground out of sight is worth a look with the window hidden: a
+/// tenth of what the window hides, or any of it once the ground changed.
+/// Blocks a look with the window hidden left unknown, as where a window
+/// touches them, count for nothing, since another look would not fill them.
+fn outOfSight(unknown: usize, unfillable: usize, hidden_blocks: usize, replaced: bool) bool {
+    const owed = unknown -| unfillable;
+    return owed > 0 and (replaced or owed * 10 >= hidden_blocks);
 }
 
-/// How often a capture with the window hidden was wanted, and given.
+fn mayRecapture(self: *Tracker, changed: bool) bool {
+    return self.recaptures.ask(self.now(), changed);
+}
+
+/// How often a capture with the window hidden was given. A ground that keeps
+/// changing, as a moving wallpaper does, is given a few in a row and then left
+/// alone until it stops; a ground that changed once is given one as soon as
+/// that is allowed, however often it was asked for meanwhile.
 const Recaptures = struct {
     given_at: i64 = std.math.minInt(i64) / 2,
-    wanted_at: i64 = std.math.minInt(i64) / 2,
+    /// When the ground last changed: asking again over the same change is no change.
+    changed_at: i64 = std.math.minInt(i64) / 2,
     streak: u8 = 0,
 
     /// Whether a capture with the window hidden may be taken at `time`, in
-    /// milliseconds; if so, it counts as taken.
-    fn ask(self: *Recaptures, time: i64) bool {
-        defer self.wanted_at = time;
-        if (time - self.wanted_at >= recapture_calm_ms) self.streak = 0;
+    /// milliseconds, `changed` telling that the ground changed just now; if
+    /// so, it counts as taken.
+    fn ask(self: *Recaptures, time: i64, changed: bool) bool {
+        if (time - self.changed_at >= recapture_calm_ms) self.streak = 0;
+        if (changed) self.changed_at = time;
         if (self.streak >= recapture_streak_most or time - self.given_at < recapture_least_ms) return false;
         self.streak += 1;
         self.given_at = time;
@@ -612,38 +672,35 @@ const Recaptures = struct {
     }
 };
 
-/// The ground of this workspace on the screen's output; a workspace not seen
-/// before starts from the ground last used there, as most share a wallpaper.
-fn groundOf(self: *Tracker, screen: Screen, workspace: Named) ?scene.Ground {
+/// The ground of the screen's output, the same under each of its workspaces.
+/// One of another size, from before the output changed, is let go.
+fn groundOf(self: *Tracker, screen: Screen) ?scene.Ground {
     const reference = self.reference.?;
     const size = reference.width * reference.height;
-    var latest: ?usize = null;
     var index = self.grounds.items.len;
     while (index > 0) {
         index -= 1;
         const kept = self.grounds.items[index];
-        if (!std.mem.eql(u8, kept.output.name(), screen.named.name()) or kept.ground.known.len != size) continue;
-        if (std.mem.eql(u8, kept.workspace.name(), workspace.name())) {
-            // The one used last goes to the end.
-            const found = self.grounds.orderedRemove(index);
-            self.grounds.append(self.gpa, found) catch {
-                found.ground.deinit(self.gpa);
-                return null;
-            };
-            return found.ground;
+        if (!std.mem.eql(u8, kept.output.name(), screen.named.name())) continue;
+        const found = self.grounds.orderedRemove(index);
+        if (found.ground.known.len != size) {
+            found.ground.deinit(self.gpa);
+            break;
         }
-        if (latest == null) latest = index;
+        // The one used last goes to the end.
+        self.grounds.append(self.gpa, found) catch {
+            found.ground.deinit(self.gpa);
+            return null;
+        };
+        return found.ground;
     }
 
-    const ground = if (latest) |found|
-        self.grounds.items[found].ground.clone(self.gpa) catch return null
-    else
-        scene.Ground.init(self.gpa, reference.width, reference.height) catch return null;
+    const ground = scene.Ground.init(self.gpa, reference.width, reference.height) catch return null;
     if (self.grounds.items.len >= grounds_kept) {
         const oldest = self.grounds.orderedRemove(0);
         oldest.ground.deinit(self.gpa);
     }
-    self.grounds.append(self.gpa, .{ .output = screen.named, .workspace = workspace, .ground = ground }) catch {
+    self.grounds.append(self.gpa, .{ .output = screen.named, .ground = ground }) catch {
         ground.deinit(self.gpa);
         return null;
     };
@@ -769,7 +826,7 @@ test "the blur covers the whole output, so a window moved or grown over it stays
     tracker.reference = .{ .width = 400, .height = 225, .values = values };
     const screen: Screen = .{
         .named = .of("DP-2", .{ .x = 1920, .y = 0, .width = 1600, .height = 900 }),
-        .output = undefined,
+        .global = 0,
         .transform = .normal,
         .factor = 4,
         .block = .{ 4, 4 },
@@ -794,7 +851,7 @@ test "a move over the same output is followed without a capture, and one onto an
     const output: Named = .of("DP-1", .{ .x = 0, .y = 0, .width = 1600, .height = 900 });
 
     try testing.expect(!tracker.follows(.{ .window = window, .output = output }));
-    tracker.screen = .{ .named = output, .output = undefined, .transform = .normal, .factor = 4, .block = .{ 4, 4 } };
+    tracker.screen = .{ .named = output, .global = 0, .transform = .normal, .factor = 4, .block = .{ 4, 4 } };
     tracker.seen = window;
 
     try testing.expect(!tracker.follows(.{ .window = window, .output = output }));
@@ -809,57 +866,109 @@ test "a move over the same output is followed without a capture, and one onto an
     try testing.expect(!tracker.follows(.{ .window = moved, .output = .of("HDMI-A-1", output.rect) }));
 }
 
-test "a workspace not seen before starts from the ground last used on its output, and few grounds are kept" {
+test "every workspace of an output shares its ground, and few grounds are kept" {
     const gpa = testing.allocator;
     const tracker = Tracker.create(gpa, testing.io, "", .{ .app_id = "test" }).?;
     defer tracker.destroy();
     tracker.reference = .{ .width = 4, .height = 2, .values = try gpa.alloc(f32, 4 * 2 * 3) };
     const screen: Screen = .{
         .named = .of("DP-1", .{ .x = 0, .y = 0, .width = 16, .height = 8 }),
-        .output = undefined,
+        .global = 0,
         .transform = .normal,
         .factor = 4,
         .block = .{ 4, 4 },
     };
 
-    const first = tracker.groundOf(screen, .of("1", nowhere)).?;
+    const first = tracker.groundOf(screen).?;
     try testing.expect(!first.known[0]);
     first.values[0] = 42;
     first.known[0] = true;
-
-    // Another workspace, likely with the same wallpaper.
-    const second = tracker.groundOf(screen, .of("2", nowhere)).?;
-    try testing.expect(second.known[0]);
-    try testing.expectEqual(42, second.values[0]);
-    second.values[0] = 7;
-    // Its own, not the first one's.
-    try testing.expectEqual(42, tracker.groundOf(screen, .of("1", nowhere)).?.values[0]);
-    try testing.expectEqual(7, tracker.groundOf(screen, .of("2", nowhere)).?.values[0]);
+    // A wallpaper learned once holds under the next workspace too.
+    try testing.expectEqual(42, tracker.groundOf(screen).?.values[0]);
+    try testing.expectEqual(1, tracker.grounds.items.len);
 
     // Another output starts from nothing.
     var other = screen;
     other.named = .of("DP-2", screen.named.rect);
-    try testing.expect(!tracker.groundOf(other, .of("1", nowhere)).?.known[0]);
+    try testing.expect(!tracker.groundOf(other).?.known[0]);
+    try testing.expect(tracker.groundOf(screen).?.known[0]);
 
     for (0..grounds_kept + 4) |index| {
         var name: [8]u8 = undefined;
-        _ = tracker.groundOf(screen, .of(try std.fmt.bufPrint(&name, "w{d}", .{index}), nowhere)).?;
+        var many = screen;
+        many.named = .of(try std.fmt.bufPrint(&name, "O-{d}", .{index}), screen.named.rect);
+        _ = tracker.groundOf(many).?;
     }
     try testing.expectEqual(grounds_kept, tracker.grounds.items.len);
 }
 
+test "an output that changed size starts its ground over" {
+    const gpa = testing.allocator;
+    const tracker = Tracker.create(gpa, testing.io, "", .{ .app_id = "test" }).?;
+    defer tracker.destroy();
+    tracker.reference = .{ .width = 4, .height = 2, .values = try gpa.alloc(f32, 4 * 2 * 3) };
+    const screen: Screen = .{
+        .named = .of("DP-1", .{ .x = 0, .y = 0, .width = 16, .height = 8 }),
+        .global = 0,
+        .transform = .normal,
+        .factor = 4,
+        .block = .{ 4, 4 },
+    };
+    tracker.groundOf(screen).?.known[0] = true;
+
+    tracker.reference.?.deinit(gpa);
+    tracker.reference = .{ .width = 8, .height = 4, .values = try gpa.alloc(f32, 8 * 4 * 3) };
+    const grown = tracker.groundOf(screen).?;
+    try testing.expectEqual(32, grown.known.len);
+    try testing.expect(!grown.known[0]);
+    try testing.expectEqual(1, tracker.grounds.items.len);
+}
+
 test "a capture with the window hidden is given now and then, and a few times in a row at most" {
     var asked: Recaptures = .{};
-    try testing.expect(asked.ask(10_000));
+    try testing.expect(asked.ask(10_000, true));
     // Too soon after the last.
-    try testing.expect(!asked.ask(11_000));
-    try testing.expect(asked.ask(14_000));
-    try testing.expect(asked.ask(18_000));
+    try testing.expect(!asked.ask(11_000, true));
+    try testing.expect(asked.ask(14_000, true));
+    try testing.expect(asked.ask(18_000, true));
     // A ground that keeps changing, as a moving wallpaper does, is left alone.
     var time: i64 = 22_000;
-    while (time < 100_000) : (time += 1_000) try testing.expect(!asked.ask(time));
-    // Once it has been still for a while, again.
-    try testing.expect(asked.ask(time + recapture_calm_ms));
+    while (time < 100_000) : (time += 1_000) try testing.expect(!asked.ask(time, true));
+    // Once it has not changed for a while, again, though it was asked for meanwhile.
+    const last_change = time - 1_000;
+    try testing.expect(!asked.ask(last_change + recapture_calm_ms - 1_000, false));
+    try testing.expect(asked.ask(last_change + recapture_calm_ms, false));
+}
+
+test "a ground changed a fourth time in quick succession is seen once it has been still a while" {
+    var asked: Recaptures = .{};
+    const changes = [_]i64{ 0, 3_500, 7_000, 9_000 };
+    var granted: [changes.len]?i64 = @splat(null);
+    for (changes, 0..) |change, index| {
+        const until = if (index + 1 < changes.len) changes[index + 1] else change + 60_000;
+        var time = change;
+        // Each step asks again, as what is out of sight stays unknown until it is given.
+        while (time < until) : (time += 1_200) {
+            if (asked.ask(time, time == change)) {
+                granted[index] = time;
+                break;
+            }
+        }
+    }
+    try testing.expect(granted[0] != null and granted[1] != null and granted[2] != null);
+    try testing.expect(granted[3].? <= changes[3] + recapture_calm_ms + 1_200);
+}
+
+test "ground out of sight that a capture with the window hidden could not fill asks for none" {
+    // A tenth of what the window hides.
+    try testing.expect(outOfSight(100, 0, 1000, false));
+    try testing.expect(!outOfSight(99, 0, 1000, false));
+    // Any of it once the ground changed.
+    try testing.expect(outOfSight(1, 0, 1000, true));
+    // What the last look with the window hidden left unknown is no reason for another.
+    try testing.expect(!outOfSight(150, 150, 1000, false));
+    try testing.expect(!outOfSight(150, 150, 1000, true));
+    try testing.expect(outOfSight(260, 150, 1000, false));
 }
 
 /// Turns a captured buffer upright the way a screenshot composes it with cairo:

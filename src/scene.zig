@@ -59,7 +59,8 @@ fn f(value: i32) f64 {
     return @floatFromInt(value);
 }
 
-/// The ground of one workspace on one output: what shows where no window is.
+/// The ground of one output: what shows where no window is, the same under
+/// each of its workspaces.
 pub const Ground = struct {
     values: []f32,
     known: []bool,

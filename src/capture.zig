@@ -187,6 +187,8 @@ pub const Watch = struct {
 const Bound = struct {
     owner: *Capture,
     proxy: *wl.Proxy,
+    /// The registry's name for the output, which tells when it goes.
+    global: u32,
     name: std.ArrayList(u8) = .empty,
     transform: wl.Transform = .normal,
 };
@@ -393,12 +395,21 @@ pub const Capture = struct {
     pub const Named = struct {
         output: *wl.Output,
         transform: wl.Transform,
+        /// The registry's name for the output: a monitor plugged in again gets a new one.
+        global: u32,
     };
 
+    /// The output with this name, as the compositor last told. The pointer
+    /// holds only until the connection is read again, as an output that goes
+    /// is let go then.
     pub fn outputNamed(self: *Capture, name: []const u8) ?Named {
-        for (self.outputs.items) |bound| {
+        // The newest first: a monitor plugged in again may be told of before the old one goes.
+        var index = self.outputs.items.len;
+        while (index > 0) {
+            index -= 1;
+            const bound = self.outputs.items[index];
             if (std.mem.eql(u8, bound.name.items, name)) {
-                return .{ .output = @ptrCast(bound.proxy), .transform = bound.transform };
+                return .{ .output = @ptrCast(bound.proxy), .transform = bound.transform, .global = bound.global };
             }
         }
         return null;
@@ -642,7 +653,7 @@ fn onGlobal(
         wl.releaseOutput(proxy);
         return;
     };
-    bound.* = .{ .owner = self, .proxy = proxy };
+    bound.* = .{ .owner = self, .proxy = proxy, .global = name };
 
     self.outputs.append(self.gpa, bound) catch {
         self.gpa.destroy(bound);
@@ -652,7 +663,19 @@ fn onGlobal(
     _ = wl.wl_proxy_add_listener(proxy, @ptrCast(&output_listener), bound);
 }
 
-fn onGlobalRemove(_: ?*anyopaque, _: *wl.Proxy, _: u32) callconv(.c) void {}
+/// An output unplugged is let go, so that it is not taken for one plugged in
+/// again under the same name.
+fn onGlobalRemove(data: ?*anyopaque, _: *wl.Proxy, name: u32) callconv(.c) void {
+    const self: *Capture = @ptrCast(@alignCast(data.?));
+    for (self.outputs.items, 0..) |bound, index| {
+        if (bound.global != name) continue;
+        _ = self.outputs.orderedRemove(index);
+        bound.name.deinit(self.gpa);
+        wl.releaseOutput(bound.proxy);
+        self.gpa.destroy(bound);
+        return;
+    }
+}
 
 const registry_listener: wl.RegistryListener = .{
     .global = &onGlobal,
@@ -860,6 +883,29 @@ fn tmpRoot(tmp: *const testing.TmpDir, buffer: []u8) !usize {
         },
         else => return tmp.dir.realPath(testing.io, buffer),
     }
+}
+
+test "an output is found by name, the one plugged in last first, with its registry name" {
+    const gpa = testing.allocator;
+    var self: Capture = .{ .gpa = gpa, .io = testing.io, .link = undefined, .registry = undefined };
+    defer {
+        for (self.outputs.items) |bound| {
+            bound.name.deinit(gpa);
+            gpa.destroy(bound);
+        }
+        self.outputs.deinit(gpa);
+    }
+    // Stand-ins for the proxies, never sent to.
+    var proxies: [2]u8 = undefined;
+    for ([_]u32{ 7, 12 }, &proxies) |global, *proxy| {
+        const bound = try gpa.create(Bound);
+        bound.* = .{ .owner = &self, .proxy = @ptrCast(proxy), .global = global };
+        try self.outputs.append(gpa, bound);
+        try bound.name.appendSlice(gpa, "DP-1");
+    }
+
+    try testing.expectEqual(12, self.outputNamed("DP-1").?.global);
+    try testing.expectEqual(null, self.outputNamed("HDMI-A-1"));
 }
 
 test "a frame is read only in a known format, with room for every pixel of a row" {

@@ -153,6 +153,11 @@ nudged: bool = false,
 /// Counts the frames while the panel is hidden for a capture of what is behind it.
 hide_tick: c.guint = 0,
 hidden_frames: u8 = 0,
+/// Counts the times the window was hidden or shown; a step begun before the
+/// last of them saw a screen that is no longer there.
+era: u32 = 0,
+/// The era the running step began in.
+step_era: u32 = 0,
 
 /// Puts a backdrop behind `panel`, a GtkOverlay, and starts following the
 /// window. Null when sway or Wayland is missing, which it warns about.
@@ -275,6 +280,7 @@ fn insideOf(point: [2]f64, size: [2]f64) bool {
 /// Stops looking at the screen while the window is hidden.
 pub fn conceal(self: *Static) void {
     self.suspended = true;
+    self.era +%= 1;
     if (self.blurring) |*runner| runner.cancel();
 }
 
@@ -282,6 +288,7 @@ pub fn conceal(self: *Static) void {
 pub fn reveal(self: *Static) void {
     if (self.closing) return;
     self.suspended = false;
+    self.era +%= 1;
     if (self.live) {
         self.backdrop.fresh = false;
         self.backdrop.placed = false;
@@ -357,6 +364,7 @@ fn tick(self: *Static) void {
 
     if (runner.spawn(self, 0, self, runner.current(), {})) {
         self.refreshing = true;
+        self.step_era = self.era;
         return;
     }
     log.warn("cannot start {s}, so the window has no blurred background", .{self.options.setting});
@@ -366,6 +374,10 @@ fn tick(self: *Static) void {
 fn arrived(self: *Static, outcome: Tracker.Outcome) void {
     self.refreshing = false;
     if (self.closing or !self.live) return;
+    // Begun before the window was hidden or shown again: what it saw, a
+    // first capture's clean screen included, is gone, and a start it failed
+    // is tried again. The restart `reveal` asked for comes next.
+    if (self.step_era != self.era) return self.scheduleRefresh();
     const found = &self.backdrop;
     self.moving = outcome == .moved;
 
@@ -664,6 +676,37 @@ test "a static blur result while the window is hidden schedules no refresh" {
     static.suspended = false;
     static.arrived(.unchanged);
     try testing.expect(static.blurring.?.pending != 0);
+}
+
+test "a step begun before the window was hidden and shown again is let go, whatever it found" {
+    var fixture: Fixture = undefined;
+    try fixture.create();
+    defer fixture.destroy();
+    const static = fixture.static;
+
+    // A first capture runs, then the window is hidden and shown before it ends.
+    static.refreshing = true;
+    static.step_era = static.era;
+    static.conceal();
+    static.reveal();
+
+    // What it saw is not shown, and the panel waits for the capture `reveal` asked for.
+    static.arrived(delivered(true));
+    try testing.expect(!static.refreshing);
+    try testing.expect(!static.backdrop.fresh);
+    try testing.expectEqual(null, c.gtk_picture_get_paintable(static.backdrop.front.picture));
+    try testing.expectApproxEqAbs(waiting_opacity, c.gtk_widget_get_opacity(fixture.panel), 1.0 / 255.0);
+
+    // Nor does a start it failed drop the blur: the next one is tried.
+    static.arrived(.{ .failed = .{ .starting = true } });
+    try testing.expect(static.active());
+    try testing.expectEqual(0, fixture.drops);
+
+    // A step begun since is taken.
+    static.step_era = static.era;
+    static.arrived(delivered(true));
+    try testing.expect(static.backdrop.fresh);
+    try testing.expect(c.gtk_picture_get_paintable(static.backdrop.front.picture) != null);
 }
 
 test "a move only shifts the blur, with no fade, and the window is looked for again within a frame" {
