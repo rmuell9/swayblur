@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const effect = @import("effect.zig");
 pub const screencopy = @import("screencopy.zig");
+pub const imagecopy = @import("imagecopy.zig");
 
 pub const Proxy = opaque {};
 pub const Queue = opaque {};

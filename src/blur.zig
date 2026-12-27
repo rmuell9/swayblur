@@ -1,6 +1,11 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
+
+// The loops over every pixel keep their checks only in debug builds: in a
+// safe release build the checks cost more than the work they guard.
+const checked = builtin.mode == .debug;
 
 pub const box_width = 13;
 pub const passes = 3;
@@ -62,6 +67,7 @@ pub fn shrink(gpa: Allocator, frame: Frame, factor: usize) Allocator.Error!Image
 
 /// Like shrink, but leaves the blocks in `skip` zero without reading them.
 pub fn shrinkAround(gpa: Allocator, frame: Frame, factor: usize, skip: ?Span) Allocator.Error!Image {
+    @setRuntimeSafety(checked);
     const step = @max(factor, 1);
     const turned = frame.quarters % 2 == 1;
 
@@ -143,7 +149,38 @@ pub fn blur(gpa: Allocator, image: Image) Allocator.Error!void {
     if (source.ptr != image.values.ptr) @memcpy(image.values, source);
 }
 
+/// Blurs again the part of `image` that a change within `changed` reaches,
+/// into `out`, which holds all of `image` blurred and packed, and returns that
+/// part. What lies farther away cannot have changed, so it is left alone.
+pub fn blurArea(gpa: Allocator, image: Image, changed: Span, out: []u8) Allocator.Error!Span {
+    const whole: Span = .{ .x = 0, .y = 0, .width = image.width, .height = image.height };
+    const reached = changed.grown(spread).within(whole);
+    // A pixel at the edge of `reached` reads up to `spread` beyond it, where
+    // the blur of the cropped part matches the whole one; at the image's own
+    // edges both repeat the edge.
+    const read = reached.grown(spread).within(whole);
+    if (reached.width == 0 or reached.height == 0) return reached;
+
+    const part = try crop(gpa, image, read);
+    defer part.deinit(gpa);
+    try blur(gpa, part);
+    packInto(part, .{ reached.x - read.x, reached.y - read.y }, reached, out, image.width);
+    return reached;
+}
+
+/// Packs the part of `image` that starts at `from` into `out`, an image
+/// `out_width` wide, at `into`.
+fn packInto(image: Image, from: [2]usize, into: Span, out: []u8, out_width: usize) void {
+    @setRuntimeSafety(checked);
+    for (0..into.height) |row| {
+        const source = image.values[((from[1] + row) * image.width + from[0]) * 3 ..][0 .. into.width * 3];
+        const target = out[((into.y + row) * out_width + into.x) * 3 ..][0 .. into.width * 3];
+        for (target, source) |*byte, value| byte.* = @intFromFloat(std.math.clamp(@round(value), 0, 255));
+    }
+}
+
 fn horizontal(line: []f32, padded: []f32) void {
+    @setRuntimeSafety(checked);
     const last = line.len / 3 - 1;
     for (0..padded.len / 3) |at| {
         const from = @min(at -| reach, last);
@@ -164,6 +201,7 @@ fn pixel(values: []const f32, at: usize) Rgb {
 }
 
 fn vertical(source: []const f32, target: []f32, running: []f32, row_len: usize, height: usize) void {
+    @setRuntimeSafety(checked);
     const last = height - 1;
 
     @memset(running, 0);
@@ -185,6 +223,7 @@ fn vertical(source: []const f32, target: []f32, running: []f32, row_len: usize, 
 }
 
 pub fn pack(image: Image, out: []u8) void {
+    @setRuntimeSafety(checked);
     for (out, image.values) |*byte, value| byte.* = @intFromFloat(std.math.clamp(@round(value), 0, 255));
 }
 
@@ -211,12 +250,33 @@ pub const Span = struct {
         };
     }
 
-    fn holds(self: Span, x: usize, y: usize) bool {
+    pub fn holds(self: Span, x: usize, y: usize) bool {
         return x >= self.x and x < self.x + self.width and y >= self.y and y < self.y + self.height;
+    }
+
+    fn grown(self: Span, by: usize) Span {
+        const x = self.x -| by;
+        const y = self.y -| by;
+        return .{ .x = x, .y = y, .width = self.x + self.width + by - x, .height = self.y + self.height + by - y };
+    }
+
+    /// The smallest span holding both; an empty one adds nothing.
+    pub fn unite(self: Span, other: Span) Span {
+        if (other.width == 0 or other.height == 0) return self;
+        if (self.width == 0 or self.height == 0) return other;
+        const x = @min(self.x, other.x);
+        const y = @min(self.y, other.y);
+        return .{
+            .x = x,
+            .y = y,
+            .width = @max(self.x + self.width, other.x + other.width) - x,
+            .height = @max(self.y + self.height, other.y + other.height) - y,
+        };
     }
 };
 
 pub fn crop(gpa: Allocator, image: Image, span: Span) Allocator.Error!Image {
+    @setRuntimeSafety(checked);
     const area = span.clipped(image.width, image.height);
     const values = try gpa.alloc(f32, area.width * area.height * 3);
     for (0..area.height) |row| {
@@ -239,10 +299,13 @@ const Edge = struct {
 
 /// Copies `current`, which sits at `at` in `reference`, into `reference` outside `hole`.
 /// Inside `hole`, which `current` cannot see, the reference follows the change along its edges.
-pub fn mend(gpa: Allocator, reference: Image, current: Image, at: [2]usize, hole: Span, kind: Hole) Allocator.Error!bool {
+/// Returns the part of `reference` that changed, if any did.
+pub fn mend(gpa: Allocator, reference: Image, current: Image, at: [2]usize, hole: Span, kind: Hole) Allocator.Error!?Span {
+    @setRuntimeSafety(checked);
     const seen = (Span{ .x = at[0], .y = at[1], .width = current.width, .height = current.height })
         .clipped(reference.width, reference.height);
     const inner = hole.within(seen);
+    var changed: Span = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
 
     if (inner.width > 0 and inner.height > 0) {
         const across = inner.width * 3;
@@ -265,10 +328,11 @@ pub fn mend(gpa: Allocator, reference: Image, current: Image, at: [2]usize, hole
         if (inner.x + inner.width < seen.x + seen.width)
             sample(reference, current, seen, &edges[3], inner.x + inner.width, inner.y, 0, 1, padded);
 
-        fill(reference, inner, &edges, kind);
+        if (fill(reference, inner, &edges, kind)) changed = inner;
     }
 
-    var changed = false;
+    var low: [2]usize = .{ std.math.maxInt(usize), std.math.maxInt(usize) };
+    var high: [2]usize = .{ 0, 0 };
     for (0..seen.height) |row| {
         for (0..seen.width) |column| {
             const x = seen.x + column;
@@ -278,11 +342,20 @@ pub fn mend(gpa: Allocator, reference: Image, current: Image, at: [2]usize, hole
             const source = current.values[(row * current.width + column) * 3 ..][0..3];
             const old: Rgb = target.*;
             const new: Rgb = source.*;
-            if (@reduce(.Max, @abs(new - old)) > 0.01) changed = true;
+            if (@reduce(.Max, @abs(new - old)) > 0.01) {
+                low = .{ @min(low[0], x), @min(low[1], y) };
+                high = .{ @max(high[0], x), @max(high[1], y) };
+            }
             target.* = new;
         }
     }
-    return changed;
+    if (low[0] <= high[0]) changed = changed.unite(.{
+        .x = low[0],
+        .y = low[1],
+        .width = high[0] + 1 - low[0],
+        .height = high[1] + 1 - low[1],
+    });
+    return if (changed.width > 0 and changed.height > 0) changed else null;
 }
 
 fn sample(
@@ -296,6 +369,7 @@ fn sample(
     dy: usize,
     padded: []f32,
 ) void {
+    @setRuntimeSafety(checked);
     for (0..edge.shift.len / 3) |step| {
         const rx = x + step * dx;
         const ry = y + step * dy;
@@ -312,7 +386,9 @@ fn sample(
     edge.present = true;
 }
 
-fn fill(reference: Image, inner: Span, edges: *const [4]Edge, kind: Hole) void {
+/// Whether anything in `inner` changed.
+fn fill(reference: Image, inner: Span, edges: *const [4]Edge, kind: Hole) bool {
+    @setRuntimeSafety(checked);
     var change: f32 = 0;
     var counted: usize = 0;
     for (edges) |edge| {
@@ -320,13 +396,14 @@ fn fill(reference: Image, inner: Span, edges: *const [4]Edge, kind: Hole) void {
         for (edge.shift) |value| change += @abs(value);
         counted += edge.shift.len;
     }
-    if (counted == 0) return;
+    if (counted == 0) return false;
 
     const fade: f32 = switch (kind) {
         .known => fade_rate * @min(change / @as(f32, @floatFromInt(counted)) / fade_level, 1),
         .unknown => 1,
     };
 
+    var moved_any = false;
     for (0..inner.height) |row| {
         for (0..inner.width) |column| {
             const near = [4]f32{
@@ -350,10 +427,14 @@ fn fill(reference: Image, inner: Span, edges: *const [4]Edge, kind: Hole) void {
 
             const target = reference.values[((inner.y + row) * reference.width + inner.x + column) * 3 ..][0..3];
             const scale: Rgb = @splat(1 / weights);
-            const moved = @as(Rgb, target.*) + shift * scale;
-            target.* = moved + (level * scale - moved) * @as(Rgb, @splat(fade));
+            const old: Rgb = target.*;
+            const moved = old + shift * scale;
+            const new = moved + (level * scale - moved) * @as(Rgb, @splat(fade));
+            if (@reduce(.Max, @abs(new - old)) > 0.01) moved_any = true;
+            target.* = new;
         }
     }
+    return moved_any;
 }
 
 const testing = std.testing;
@@ -533,7 +614,7 @@ test "mending a hole follows the change along its edges, and leaves it alone whe
         const current = try flat(gpa, 20, 14, case.now);
         defer current.deinit(gpa);
 
-        try testing.expectEqual(case.changed, try mend(gpa, reference, current, case.at, case.hole, .known));
+        try testing.expectEqual(case.changed, try mend(gpa, reference, current, case.at, case.hole, .known) != null);
 
         const middle = ((case.hole.y + 2) * 32 + case.hole.x + 3) * 3;
         try testing.expectApproxEqAbs(case.inside, reference.values[middle], 1e-3);
@@ -579,5 +660,69 @@ test "a shrink around a hole reads every block but those in it" {
             const wanted = if (hole.holds(x, y)) @as([3]f32, @splat(0)) else whole.values[at..][0..3].*;
             try testing.expectEqualSlices(f32, &wanted, around.values[at..][0..3]);
         }
+    }
+}
+
+test "mending reports the part that changed, holding the hole when it was filled" {
+    const gpa = testing.allocator;
+    const reference = try flat(gpa, 32, 24, 100);
+    defer reference.deinit(gpa);
+    const current = try flat(gpa, 20, 14, 100);
+    defer current.deinit(gpa);
+    const none: Span = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+
+    try testing.expectEqual(null, try mend(gpa, reference, current, .{ 4, 2 }, none, .known));
+
+    current.values[(3 * 20 + 5) * 3 + 1] = 140;
+    current.values[(9 * 20 + 2) * 3] = 10;
+    try testing.expectEqual(Span{ .x = 6, .y = 5, .width = 4, .height = 7 }, (try mend(gpa, reference, current, .{ 4, 2 }, none, .known)).?);
+
+    // The edges around the hole changed, so the hole was filled too.
+    const hole: Span = .{ .x = 10, .y = 6, .width = 6, .height = 4 };
+    const brighter = try flat(gpa, 20, 14, 160);
+    defer brighter.deinit(gpa);
+    const found = (try mend(gpa, reference, brighter, .{ 4, 2 }, hole, .known)).?;
+    try testing.expectEqual(Span{ .x = 4, .y = 2, .width = 20, .height = 14 }, found);
+}
+
+test "blurring again only where a change reaches gives what blurring everything gives" {
+    const gpa = testing.allocator;
+    var random: std.Random.DefaultPrng = .init(0x7a11);
+    const width = 96;
+    const height = 64;
+
+    const image = try flat(gpa, width, height, 0);
+    defer image.deinit(gpa);
+    for (image.values) |*value| value.* = random.random().float(f32) * 255;
+
+    var kept: [width * height * 3]u8 = undefined;
+    {
+        const copy = try crop(gpa, image, .{ .x = 0, .y = 0, .width = width, .height = height });
+        defer copy.deinit(gpa);
+        try blur(gpa, copy);
+        pack(copy, &kept);
+    }
+
+    const changes = [_]Span{
+        .{ .x = 40, .y = 30, .width = 5, .height = 3 },
+        .{ .x = 0, .y = 0, .width = 7, .height = 50 },
+        .{ .x = 80, .y = 55, .width = 16, .height = 9 },
+    };
+    for (changes) |changed| {
+        for (0..changed.height) |row| {
+            for (0..changed.width) |column| {
+                const at = ((changed.y + row) * width + changed.x + column) * 3;
+                image.values[at..][0..3].* = .{ 255, 0, random.random().float(f32) * 255 };
+            }
+        }
+        const reached = try blurArea(gpa, image, changed, &kept);
+        try testing.expect(reached.width <= changed.width + 2 * spread);
+
+        const copy = try crop(gpa, image, .{ .x = 0, .y = 0, .width = width, .height = height });
+        defer copy.deinit(gpa);
+        try blur(gpa, copy);
+        var whole: [width * height * 3]u8 = undefined;
+        pack(copy, &whole);
+        for (kept, whole) |part, all| try testing.expect(@abs(@as(i16, part) - all) <= 1);
     }
 }

@@ -11,6 +11,7 @@
 pub const blur = @import("blur.zig");
 pub const box = @import("box.zig");
 pub const capture = @import("capture.zig");
+pub const scene = @import("scene.zig");
 pub const sway = @import("sway.zig");
 pub const wayland = @import("wayland/c.zig");
 pub const Effect = @import("Effect.zig");
@@ -22,6 +23,7 @@ test {
     _ = blur;
     _ = box;
     _ = capture;
+    _ = scene;
     _ = sway;
     _ = wayland;
     _ = Effect;

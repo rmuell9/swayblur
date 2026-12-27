@@ -1,5 +1,6 @@
 //! Captures an output, or a part of it, through wlr-screencopy on a Wayland
-//! connection of its own.
+//! connection of its own; and, where the compositor offers
+//! ext-image-copy-capture, single windows, whole even where they are covered.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.swayblur);
 
 const screencopy = wl.screencopy;
+const imagecopy = wl.imagecopy;
 
 const frame_timeout_ms = 2000;
 const max_pixels: u64 = 1 << 28;
@@ -76,6 +78,112 @@ fn readable(pending: Pending) bool {
     return @as(u64, pending.stride) * pending.height <= std.math.maxInt(i32);
 }
 
+/// A window the compositor tells of, by its ext-foreign-toplevel identifier.
+const Toplevel = struct {
+    owner: *Capture,
+    proxy: *wl.Proxy,
+    identifier: [identifier_max]u8 = undefined,
+    identifier_len: usize = 0,
+    closed: bool = false,
+
+    fn named(self: *const Toplevel) []const u8 {
+        return self.identifier[0..self.identifier_len];
+    }
+};
+
+const identifier_max = 64;
+
+/// One window captured again each time it changes, into a buffer of its own.
+/// A frame is asked for ahead: the compositor answers it once the window
+/// changes, and until `again` nothing more is copied.
+pub const Watch = struct {
+    owner: *Capture,
+    identifier: [identifier_max]u8 = undefined,
+    identifier_len: usize = 0,
+    source: *wl.Proxy,
+    session: *wl.Proxy,
+    /// What the compositor last said the buffer must be.
+    width: u32 = 0,
+    height: u32 = 0,
+    format: ?u32 = null,
+    described: bool = false,
+    stopped: bool = false,
+    kept: ?Kept = null,
+    frame: ?*wl.Proxy = null,
+    copied: bool = false,
+    broken: bool = false,
+    /// The buffer holds the whole window.
+    whole: bool = false,
+    /// A frame came that has not been looked at.
+    fresh: bool = false,
+    /// Asked for since the last sweep.
+    wanted: bool = true,
+
+    fn named(self: *const Watch) []const u8 {
+        return self.identifier[0..self.identifier_len];
+    }
+
+    fn isDescribed(self: *const Watch) bool {
+        return self.described;
+    }
+
+    fn isCopied(self: *const Watch) bool {
+        return self.copied;
+    }
+
+    /// The window as last captured; it stays put until `again`.
+    pub fn image(self: *const Watch) ?Frame {
+        if (!self.whole or self.broken or self.stopped) return null;
+        const kept = self.kept orelse return null;
+        return .{
+            .format = @fromBackingInt(kept.format),
+            .width = kept.width,
+            .height = kept.height,
+            .stride = kept.stride,
+            .inverted = false,
+            .pixels = kept.pixels,
+            .owned = false,
+        };
+    }
+
+    /// Whether the window changed since it was last looked at, or can no longer be captured.
+    pub fn changed(self: *const Watch) bool {
+        return self.fresh or self.broken or self.stopped;
+    }
+
+    /// Asks for the next change, once the last one has been read.
+    pub fn again(self: *Watch) void {
+        self.fresh = false;
+        if (!self.copied or self.broken or self.stopped) return;
+        self.request(false);
+    }
+
+    fn request(self: *Watch, first: bool) void {
+        if (self.frame) |found| imagecopy.destroyFrame(found);
+        self.frame = null;
+        self.copied = false;
+        const kept = self.kept orelse return;
+        const frame = imagecopy.createFrame(self.session) orelse {
+            self.broken = true;
+            return;
+        };
+        self.owner.link.adopt(frame);
+        _ = wl.wl_proxy_add_listener(frame, @ptrCast(&watch_frame_listener), self);
+        imagecopy.attachBuffer(frame, kept.buffer);
+        if (first) imagecopy.damageBuffer(frame, 0, 0, @intCast(kept.width), @intCast(kept.height));
+        imagecopy.captureFrame(frame);
+        self.frame = frame;
+    }
+
+    fn destroy(self: *Watch) void {
+        if (self.frame) |found| imagecopy.destroyFrame(found);
+        imagecopy.destroySession(self.session);
+        imagecopy.destroySource(self.source);
+        if (self.kept) |found| found.drop();
+        self.owner.gpa.destroy(self);
+    }
+};
+
 const Bound = struct {
     owner: *Capture,
     proxy: *wl.Proxy,
@@ -92,6 +200,11 @@ pub const Capture = struct {
     manager: ?*wl.Proxy = null,
     outputs: std.ArrayList(*Bound) = .empty,
     kept: ?Kept = null,
+    toplevel_list: ?*wl.Proxy = null,
+    source_manager: ?*wl.Proxy = null,
+    copy_manager: ?*wl.Proxy = null,
+    toplevels: std.ArrayList(*Toplevel) = .empty,
+    watches: std.ArrayList(*Watch) = .empty,
 
     pub fn connect(gpa: Allocator, io: std.Io, display: *wl.Display) ?*Capture {
         const link = wl.Connection.open(display) orelse return null;
@@ -122,6 +235,16 @@ pub const Capture = struct {
     }
 
     pub fn close(self: *Capture) void {
+        for (self.watches.items) |found| found.destroy();
+        self.watches.deinit(self.gpa);
+        for (self.toplevels.items) |toplevel| {
+            imagecopy.destroyHandle(toplevel.proxy);
+            self.gpa.destroy(toplevel);
+        }
+        self.toplevels.deinit(self.gpa);
+        if (self.toplevel_list) |found| imagecopy.destroyList(found);
+        if (self.source_manager) |found| imagecopy.destroySourceManager(found);
+        if (self.copy_manager) |found| imagecopy.destroyManager(found);
         if (self.kept) |found| found.drop();
         for (self.outputs.items) |bound| {
             bound.name.deinit(self.gpa);
@@ -139,6 +262,132 @@ pub const Capture = struct {
 
     pub fn settle(self: *Capture) void {
         _ = self.link.roundtrip();
+    }
+
+    /// Whether single windows can be captured.
+    pub fn watchesWindows(self: *const Capture) bool {
+        return self.toplevel_list != null and self.source_manager != null and self.copy_manager != null;
+    }
+
+    /// Reads what the compositor sent without waiting: windows that came or
+    /// went, and frames of watched windows that changed.
+    pub fn poll(self: *Capture) void {
+        for (0..64) |_| {
+            if (self.link.pump(0) != .arrived) break;
+        }
+        var index: usize = 0;
+        while (index < self.toplevels.items.len) {
+            const toplevel = self.toplevels.items[index];
+            if (!toplevel.closed) {
+                index += 1;
+                continue;
+            }
+            imagecopy.destroyHandle(toplevel.proxy);
+            self.gpa.destroy(toplevel);
+            _ = self.toplevels.swapRemove(index);
+        }
+    }
+
+    /// Whether a watched window changed since it was last looked at.
+    pub fn anyChanged(self: *const Capture) bool {
+        for (self.watches.items) |found| if (found.changed()) return true;
+        return false;
+    }
+
+    /// The window with this ext-foreign-toplevel identifier, captured whole:
+    /// at once the first time, then as it was at its last change. Null when
+    /// it cannot be captured.
+    pub fn watch(self: *Capture, identifier: []const u8) ?*Watch {
+        if (!self.watchesWindows() or identifier.len == 0 or identifier.len > identifier_max) return null;
+        for (self.watches.items, 0..) |found, index| {
+            if (!std.mem.eql(u8, found.named(), identifier)) continue;
+            found.wanted = true;
+            if (!found.broken and !found.stopped and found.whole) return found;
+            // A window resized or closed starts over, so its first frame comes at once.
+            found.destroy();
+            _ = self.watches.swapRemove(index);
+            break;
+        }
+        const made = self.begin(identifier) catch return null;
+        return made;
+    }
+
+    /// Lets go of every window not asked for since the last sweep.
+    pub fn sweep(self: *Capture) void {
+        var index: usize = 0;
+        while (index < self.watches.items.len) {
+            const found = self.watches.items[index];
+            if (found.wanted and !found.stopped) {
+                found.wanted = false;
+                index += 1;
+                continue;
+            }
+            found.destroy();
+            _ = self.watches.swapRemove(index);
+        }
+    }
+
+    fn toplevelNamed(self: *Capture, identifier: []const u8) ?*Toplevel {
+        for (self.toplevels.items) |toplevel| {
+            if (!toplevel.closed and std.mem.eql(u8, toplevel.named(), identifier)) return toplevel;
+        }
+        return null;
+    }
+
+    fn begin(self: *Capture, identifier: []const u8) Error!*Watch {
+        // A window that just opened may not have been told of yet.
+        const toplevel = self.toplevelNamed(identifier) orelse blk: {
+            _ = self.link.roundtrip();
+            break :blk self.toplevelNamed(identifier) orelse return error.Unavailable;
+        };
+        const source = imagecopy.createSource(self.source_manager.?, toplevel.proxy) orelse return error.Unavailable;
+        const session = imagecopy.createSession(self.copy_manager.?, source, imagecopy.no_options) orelse {
+            imagecopy.destroySource(source);
+            return error.Unavailable;
+        };
+        self.link.adopt(source);
+        self.link.adopt(session);
+
+        const made = self.gpa.create(Watch) catch {
+            imagecopy.destroySession(session);
+            imagecopy.destroySource(source);
+            return error.Unavailable;
+        };
+        made.* = .{ .owner = self, .source = source, .session = session };
+        @memcpy(made.identifier[0..identifier.len], identifier);
+        made.identifier_len = identifier.len;
+        _ = wl.wl_proxy_add_listener(session, @ptrCast(&session_listener), made);
+        errdefer made.destroy();
+
+        if (!self.wait(made, Watch.isDescribed)) return error.Unavailable;
+        const format = made.format orelse return error.Unavailable;
+        const pending: Pending = .{ .format = format, .width = made.width, .height = made.height, .stride = made.width * 4 };
+        if (!readable(pending)) return error.Unavailable;
+        made.kept = try self.allocate(self.shm.?, pending);
+
+        made.request(true);
+        if (!self.wait(made, Watch.isCopied)) return error.Unavailable;
+        made.whole = true;
+        made.fresh = false;
+        made.again();
+
+        self.watches.append(self.gpa, made) catch return error.Unavailable;
+        return made;
+    }
+
+    fn wait(self: *Capture, made: *Watch, done: *const fn (*const Watch) bool) bool {
+        const clock: std.Io.Clock = .awake;
+        const deadline = clock.now(self.io).addDuration(.fromMilliseconds(frame_timeout_ms));
+        while (!done(made)) {
+            if (made.broken or made.stopped) return false;
+            const left = clock.now(self.io).durationTo(deadline).toMilliseconds();
+            if (left <= 0) return false;
+            switch (self.link.pump(@intCast(left))) {
+                .arrived, .interrupted => {},
+                .timeout, .broken => return false,
+            }
+        }
+        return true;
     }
 
     pub const Named = struct {
@@ -371,6 +620,21 @@ fn onGlobal(
         return;
     }
 
+    if (std.mem.eql(u8, offered, std.mem.span(imagecopy.list_interface.name))) {
+        // The compositor tells of every window as soon as the list is bound.
+        self.toplevel_list = wl.bind(registry, name, &imagecopy.list_interface, 1);
+        if (self.toplevel_list) |list| _ = wl.wl_proxy_add_listener(list, @ptrCast(&list_listener), self);
+        return;
+    }
+    if (std.mem.eql(u8, offered, std.mem.span(imagecopy.source_manager_interface.name))) {
+        self.source_manager = wl.bind(registry, name, &imagecopy.source_manager_interface, 1);
+        return;
+    }
+    if (std.mem.eql(u8, offered, std.mem.span(imagecopy.manager_interface.name))) {
+        self.copy_manager = wl.bind(registry, name, &imagecopy.manager_interface, 1);
+        return;
+    }
+
     if (!std.mem.eql(u8, offered, "wl_output")) return;
 
     const proxy = wl.bind(registry, name, &wl.wl_output_interface, @min(version, 4)) orelse return;
@@ -473,6 +737,116 @@ const frame_listener: screencopy.FrameListener = .{
     .flags = &onFrameFlags,
     .ready = &onFrameReady,
     .failed = &onFrameFailed,
+};
+
+fn onToplevel(data: ?*anyopaque, _: *wl.Proxy, handle: *wl.Proxy) callconv(.c) void {
+    const self: *Capture = @ptrCast(@alignCast(data.?));
+    const made = self.gpa.create(Toplevel) catch {
+        imagecopy.destroyHandle(handle);
+        return;
+    };
+    made.* = .{ .owner = self, .proxy = handle };
+    self.toplevels.append(self.gpa, made) catch {
+        self.gpa.destroy(made);
+        imagecopy.destroyHandle(handle);
+        return;
+    };
+    _ = wl.wl_proxy_add_listener(handle, @ptrCast(&handle_listener), made);
+}
+
+fn onListFinished(_: ?*anyopaque, _: *wl.Proxy) callconv(.c) void {}
+
+const list_listener: imagecopy.ListListener = .{ .toplevel = &onToplevel, .finished = &onListFinished };
+
+fn onToplevelClosed(data: ?*anyopaque, _: *wl.Proxy) callconv(.c) void {
+    const self: *Toplevel = @ptrCast(@alignCast(data.?));
+    self.closed = true;
+}
+
+fn onToplevelDone(_: ?*anyopaque, _: *wl.Proxy) callconv(.c) void {}
+
+fn onToplevelText(_: ?*anyopaque, _: *wl.Proxy, _: [*:0]const u8) callconv(.c) void {}
+
+fn onToplevelIdentifier(data: ?*anyopaque, _: *wl.Proxy, identifier: [*:0]const u8) callconv(.c) void {
+    const self: *Toplevel = @ptrCast(@alignCast(data.?));
+    const text = std.mem.span(identifier);
+    self.identifier_len = @min(text.len, identifier_max);
+    @memcpy(self.identifier[0..self.identifier_len], text[0..self.identifier_len]);
+}
+
+const handle_listener: imagecopy.HandleListener = .{
+    .closed = &onToplevelClosed,
+    .done = &onToplevelDone,
+    .title = &onToplevelText,
+    .app_id = &onToplevelText,
+    .identifier = &onToplevelIdentifier,
+};
+
+fn onSessionSize(data: ?*anyopaque, _: *wl.Proxy, width: u32, height: u32) callconv(.c) void {
+    const self: *Watch = @ptrCast(@alignCast(data.?));
+    // A new size is told again in full, then done; a frame of the old size fails meanwhile.
+    if (self.described and (width != self.width or height != self.height)) self.broken = true;
+    self.width = width;
+    self.height = height;
+}
+
+fn onSessionFormat(data: ?*anyopaque, _: *wl.Proxy, format: u32) callconv(.c) void {
+    const self: *Watch = @ptrCast(@alignCast(data.?));
+    if (self.described or layoutOf(@fromBackingInt(format)) == null) return;
+    // The first readable format offered is taken; an opaque one is as good as any.
+    if (self.format == null) self.format = format;
+}
+
+fn onSessionDevice(_: ?*anyopaque, _: *wl.Proxy, _: *const anyopaque) callconv(.c) void {}
+
+fn onSessionDmabuf(_: ?*anyopaque, _: *wl.Proxy, _: u32, _: *const anyopaque) callconv(.c) void {}
+
+fn onSessionDone(data: ?*anyopaque, _: *wl.Proxy) callconv(.c) void {
+    const self: *Watch = @ptrCast(@alignCast(data.?));
+    self.described = true;
+}
+
+fn onSessionStopped(data: ?*anyopaque, _: *wl.Proxy) callconv(.c) void {
+    const self: *Watch = @ptrCast(@alignCast(data.?));
+    self.stopped = true;
+}
+
+const session_listener: imagecopy.SessionListener = .{
+    .buffer_size = &onSessionSize,
+    .shm_format = &onSessionFormat,
+    .dmabuf_device = &onSessionDevice,
+    .dmabuf_format = &onSessionDmabuf,
+    .done = &onSessionDone,
+    .stopped = &onSessionStopped,
+};
+
+fn onWatchTransform(data: ?*anyopaque, _: *wl.Proxy, transform: u32) callconv(.c) void {
+    const self: *Watch = @ptrCast(@alignCast(data.?));
+    // A window handed over turned is not read; it is taken again later.
+    if (transform != 0) self.broken = true;
+}
+
+fn onWatchDamage(_: ?*anyopaque, _: *wl.Proxy, _: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
+
+fn onWatchTime(_: ?*anyopaque, _: *wl.Proxy, _: u32, _: u32, _: u32) callconv(.c) void {}
+
+fn onWatchReady(data: ?*anyopaque, _: *wl.Proxy) callconv(.c) void {
+    const self: *Watch = @ptrCast(@alignCast(data.?));
+    self.copied = true;
+    self.fresh = true;
+}
+
+fn onWatchFailed(data: ?*anyopaque, _: *wl.Proxy, _: u32) callconv(.c) void {
+    const self: *Watch = @ptrCast(@alignCast(data.?));
+    self.broken = true;
+}
+
+const watch_frame_listener: imagecopy.FrameListener = .{
+    .transform = &onWatchTransform,
+    .damage = &onWatchDamage,
+    .presentation_time = &onWatchTime,
+    .ready = &onWatchReady,
+    .failed = &onWatchFailed,
 };
 
 const testing = std.testing;

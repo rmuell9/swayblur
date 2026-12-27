@@ -52,6 +52,11 @@ pub extern fn g_get_monotonic_time() i64;
 pub extern fn g_timeout_add(interval: guint, function: SourceFunc, data: gpointer) guint;
 pub extern fn g_idle_add(function: SourceFunc, data: gpointer) guint;
 pub extern fn g_source_remove(tag: guint) gboolean;
+pub const io_in: c_uint = 1;
+pub const io_err: c_uint = 8;
+pub const io_hup: c_uint = 16;
+pub const FdFunc = *const fn (fd: c_int, condition: c_uint, data: gpointer) callconv(.c) gboolean;
+pub extern fn g_unix_fd_add(fd: c_int, condition: c_uint, function: FdFunc, data: gpointer) guint;
 pub extern fn g_type_check_instance_is_a(instance: *anyopaque, iface_type: GType) gboolean;
 pub extern fn g_signal_connect_data(
     instance: *anyopaque,
@@ -102,6 +107,8 @@ pub extern fn gtk_widget_set_visible(target: *Widget, visible: gboolean) void;
 pub extern fn gtk_widget_get_visible(target: *Widget) gboolean;
 pub extern fn gtk_widget_set_can_target(target: *Widget, can_target: gboolean) void;
 pub extern fn gtk_widget_get_native(target: *Widget) ?*Widget;
+pub extern fn gtk_widget_get_width(target: *Widget) c_int;
+pub extern fn gtk_widget_get_height(target: *Widget) c_int;
 pub extern fn gtk_widget_compute_bounds(target: *Widget, relative: *Widget, bounds: *graphene_rect_t) gboolean;
 pub extern fn gtk_native_get_surface_transform(native: *Widget, x: *f64, y: *f64) void;
 pub extern fn gtk_native_get_surface(native: *Widget) ?*Surface;

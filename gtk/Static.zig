@@ -7,9 +7,9 @@
 //!
 //! A window that moves is looked for twice a frame until it stops, and each
 //! move only shifts the blur, so the background keeps up with a drag. Sway
-//! takes the pointer from a window it starts to drag, so for a while after
-//! the pointer leaves the panel the window is looked for often enough to
-//! catch a drag as it begins.
+//! takes the pointer from a window it starts to drag, wherever it was, so for
+//! a while after the pointer leaves from inside the panel, not across its
+//! edge, the window is looked for often enough to catch a drag as it begins.
 //!
 //! The host creates it before the window is realized, calls `layout` from its
 //! surface's "layout" signal and `destroy` when the window goes. Should the
@@ -26,18 +26,24 @@ const Static = @This();
 
 const Allocator = std.mem.Allocator;
 const Tracker = swayblur.Tracker;
+const sway = swayblur.sway;
 const log = std.log.scoped(.swayblur);
 
 // At 0 GTK 4.12 attaches no buffer, hence sway never maps the window to place.
 pub const waiting_opacity = 0.01;
 const refresh_fast_ms = 100;
 const refresh_idle_ms = 400;
-// Half a frame: at 60Hz the blur trails a drag by a frame or less.
-const follow_longest_ms = 8;
-const follow_shortest_ms = 3;
+// While a window moves it is looked for half a frame after the last look: at
+// 60Hz the blur trails a drag by about a frame.
+const follow_frame_us = 16_667;
+const follow_shortest_us = 3 * std.time.us_per_ms;
 const watch_ms = 25;
-const watch_away_us = 1500 * std.time.us_per_ms;
-const watch_moved_us = 300 * std.time.us_per_ms;
+// Frames the panel stays hidden before the screen behind it is captured, so
+// that sway has drawn it hidden.
+const hide_frames = 3;
+const watch_away_us = 1000 * std.time.us_per_ms;
+// A pointer last seen this close to the panel's edge left across it, not for a drag.
+const edge_px = 24;
 
 pub const Options = struct {
     identity: swayblur.sway.Identity,
@@ -129,13 +135,24 @@ quiet: u4 = 0,
 motion: ?*c.EventController = null,
 /// The last step found the window moved.
 moving: bool = false,
-/// The pointer left the panel, as it does when sway starts a drag.
+/// The pointer left the panel from inside it, as it does when sway starts a drag.
 away: bool = false,
+/// Where the pointer was last seen on the panel.
+pointer: [2]f64 = .{ 0, 0 },
 /// Until then, on the monotonic clock, a still window is looked for often.
 watch_until: i64 = 0,
 layout_height: c_int = 0,
 suspended: bool = false,
 closing: bool = false,
+/// Sway tells on this connection when workspaces, windows or outputs change,
+/// which can change what lies behind the panel without it moving.
+events: ?std.Io.net.Stream = null,
+events_source: c.guint = 0,
+/// Sway told of a change while a step ran, so the next one comes at once.
+nudged: bool = false,
+/// Counts the frames while the panel is hidden for a capture of what is behind it.
+hide_tick: c.guint = 0,
+hidden_frames: u8 = 0,
 
 /// Puts a backdrop behind `panel`, a GtkOverlay, and starts following the
 /// window. Null when sway or Wayland is missing, which it warns about.
@@ -178,7 +195,8 @@ fn make(gpa: Allocator, io: std.Io, socket: []const u8, options: Options, panel:
     // Kept, so that `destroy` finds it whether or not the panel went first.
     const motion = c.gtk_event_controller_motion_new();
     _ = c.g_object_ref(motion);
-    c.connect(motion, "enter", &onEnter, self);
+    c.connect(motion, "enter", &onPointer, self);
+    c.connect(motion, "motion", &onPointer, self);
     c.connect(motion, "leave", &onLeave, self);
     c.gtk_widget_add_controller(panel, motion);
     self.motion = motion;
@@ -187,10 +205,17 @@ fn make(gpa: Allocator, io: std.Io, socket: []const u8, options: Options, panel:
 
 pub fn destroy(self: *Static) void {
     self.closing = true;
+    // A panel already gone took its widgets and their tick callbacks with it.
+    var panel_alive = true;
     if (self.motion) |motion| {
-        if (c.gtk_event_controller_get_widget(motion)) |owner| c.gtk_widget_remove_controller(owner, motion);
+        const owner = c.gtk_event_controller_get_widget(motion);
+        panel_alive = owner != null;
+        if (owner) |found| c.gtk_widget_remove_controller(found, motion);
         c.g_object_unref(motion);
     }
+    if (!panel_alive) self.backdrop.fading = 0;
+    if (self.hide_tick != 0 and panel_alive) c.gtk_widget_remove_tick_callback(self.panel, self.hide_tick);
+    self.unlisten();
     if (self.blurring) |*runner| runner.stop();
     if (self.tracker) |tracker| tracker.destroy();
     if (self.live) self.backdrop.release();
@@ -221,15 +246,30 @@ fn watch(self: *Static, length_us: i64) void {
 
 fn onLeave(_: *c.EventController, data: c.gpointer) callconv(.c) void {
     const self = staticFrom(data);
+    if (!self.inside()) return;
     self.away = true;
     self.watch(watch_away_us);
     self.hurry();
 }
 
-fn onEnter(_: *c.EventController, _: f64, _: f64, data: c.gpointer) callconv(.c) void {
+fn onPointer(_: *c.EventController, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const self = staticFrom(data);
+    self.pointer = .{ x, y };
+    if (!self.away) return;
     self.away = false;
     self.watch_until = 0;
+}
+
+/// Whether the pointer was last seen well inside the panel.
+fn inside(self: *const Static) bool {
+    const width = c.gtk_widget_get_width(self.panel);
+    const height = c.gtk_widget_get_height(self.panel);
+    return insideOf(self.pointer, .{ @floatFromInt(width), @floatFromInt(height) });
+}
+
+fn insideOf(point: [2]f64, size: [2]f64) bool {
+    const x, const y = point;
+    return x >= edge_px and y >= edge_px and x <= size[0] - edge_px and y <= size[1] - edge_px;
 }
 
 /// Stops looking at the screen while the window is hidden.
@@ -258,11 +298,60 @@ fn start(self: *Static) void {
     };
     self.tracker = tracker;
     self.blurring = .{ .gpa = self.gpa, .io = self.io };
+    self.listen();
     self.tick();
 }
 
+/// Asks sway to tell of changes that can change what lies behind the panel.
+/// Without it, they are only seen at the next look.
+fn listen(self: *Static) void {
+    const stream = sway.subscribe(self.gpa, self.io, self.socket, "[\"workspace\",\"window\",\"output\"]") catch |err| {
+        log.info("sway will not tell of workspace changes: {t}; they are seen at the next look", .{err});
+        return;
+    };
+    self.events = stream;
+    self.events_source = c.g_unix_fd_add(stream.socket.handle, c.io_in | c.io_err | c.io_hup, &onEvents, self);
+}
+
+fn unlisten(self: *Static) void {
+    if (self.events_source != 0) _ = c.g_source_remove(self.events_source);
+    self.events_source = 0;
+    if (self.events) |stream| stream.close(self.io);
+    self.events = null;
+}
+
+fn onEvents(fd: c_int, condition: c_uint, data: c.gpointer) callconv(.c) c.gboolean {
+    const self = staticFrom(data);
+    // Only that something changed matters, not what: the next look sees it.
+    var buffer: [4096]u8 = undefined;
+    var open = condition & (c.io_err | c.io_hup) == 0;
+    while (open) {
+        const got = std.c.recv(fd, &buffer, buffer.len, std.c.MSG.DONTWAIT);
+        if (got > 0) continue;
+        if (got < 0 and std.c.errno(got) == .AGAIN) break;
+        if (got < 0 and std.c.errno(got) == .INTR) continue;
+        open = false;
+    }
+    self.nudge();
+    if (open) return c.source_continue;
+    self.events_source = 0;
+    if (self.events) |stream| stream.close(self.io);
+    self.events = null;
+    return c.source_remove;
+}
+
+/// Looks at the screen soon, as something behind the panel may have changed.
+fn nudge(self: *Static) void {
+    if (self.closing or !self.live or self.suspended) return;
+    if (self.refreshing) {
+        self.nudged = true;
+        return;
+    }
+    self.hurry();
+}
+
 fn tick(self: *Static) void {
-    if (self.closing or self.suspended or self.refreshing or !self.live) return;
+    if (self.closing or self.suspended or self.refreshing or !self.live or self.hide_tick != 0) return;
     if (self.tracker == null) return;
     const runner = if (self.blurring) |*found| found else return;
 
@@ -292,9 +381,11 @@ fn arrived(self: *Static, outcome: Tracker.Outcome) void {
         // The blur reaches over the whole output, so moving it is enough.
         .moved => |window| {
             self.quiet = 0;
-            self.watch(if (self.away) watch_away_us else watch_moved_us);
+            if (self.away) self.watch(watch_away_us);
             if (found.follow(window) and found.fresh and found.placed) self.place();
         },
+        // Seen again once sway draws the panel hidden.
+        .recapture => return self.recapture(),
         .blurred => |blurred| {
             self.quiet = 0;
             if (blurred.fresh) {
@@ -312,26 +403,38 @@ fn arrived(self: *Static, outcome: Tracker.Outcome) void {
 }
 
 fn scheduleRefresh(self: *Static) void {
-    if (self.closing or self.suspended or !self.live) return;
+    if (self.closing or self.suspended or !self.live or self.hide_tick != 0) return;
     const runner = if (self.blurring) |*runner| runner else return;
     if (!self.backdrop.fresh) return self.tick();
-    if (self.moving) return runner.after(self, self.followInterval());
+    if (self.moving) return runner.after(self, self.untilLook());
+    if (self.nudged) {
+        self.nudged = false;
+        return runner.after(self, 0);
+    }
     if (c.g_get_monotonic_time() < self.watch_until) return runner.after(self, watch_ms);
 
     const backoff = @as(c.guint, refresh_fast_ms) << @min(self.quiet, 4);
     runner.after(self, @min(backoff, refresh_idle_ms));
 }
 
-/// Half a frame of the monitor the window is on.
-fn followInterval(self: *Static) c.guint {
-    const native = c.gtk_widget_get_native(self.panel) orelse return follow_longest_ms;
-    const surface = c.gtk_native_get_surface(native) orelse return follow_longest_ms;
-    const display = c.gdk_display_get_default() orelse return follow_longest_ms;
-    const monitor = c.gdk_display_get_monitor_at_surface(display, surface) orelse return follow_longest_ms;
+/// Milliseconds until the next look at a moving window: half a frame.
+fn untilLook(self: *Static) c.guint {
+    return halfFrameMs(self.frameLength());
+}
+
+fn halfFrameMs(frame: i64) c.guint {
+    return @intCast(@divTrunc(@max(@divTrunc(frame, 2), follow_shortest_us), std.time.us_per_ms));
+}
+
+/// A frame of the monitor the window is on, in microseconds.
+fn frameLength(self: *Static) i64 {
+    const native = c.gtk_widget_get_native(self.panel) orelse return follow_frame_us;
+    const surface = c.gtk_native_get_surface(native) orelse return follow_frame_us;
+    const display = c.gdk_display_get_default() orelse return follow_frame_us;
+    const monitor = c.gdk_display_get_monitor_at_surface(display, surface) orelse return follow_frame_us;
     const millihertz = c.gdk_monitor_get_refresh_rate(monitor);
-    if (millihertz <= 0) return follow_longest_ms;
-    const half: c.guint = @intCast(@divTrunc(500 * std.time.ms_per_s, millihertz));
-    return std.math.clamp(half, follow_shortest_ms, follow_longest_ms);
+    if (millihertz <= 0) return follow_frame_us;
+    return @divTrunc(1000 * std.time.us_per_s, millihertz);
 }
 
 fn place(self: *Static) void {
@@ -347,6 +450,31 @@ fn drop(self: *Static) void {
     self.live = false;
     if (self.dropped) |hook| hook.call(hook.context);
     self.showPanel();
+}
+
+/// Hides the panel for a few frames, then captures the screen behind it
+/// afresh, as when it is first shown.
+fn recapture(self: *Static) void {
+    if (self.suspended or self.hide_tick != 0) return;
+    if (self.blurring) |*runner| runner.cancel();
+    self.backdrop.fresh = false;
+    self.backdrop.placed = false;
+    self.moving = false;
+    c.gtk_widget_set_opacity(self.panel, waiting_opacity);
+    self.hidden_frames = 0;
+    self.hide_tick = c.gtk_widget_add_tick_callback(self.panel, &onHiddenFrame, self, null);
+}
+
+fn onHiddenFrame(_: *c.Widget, _: *c.FrameClock, data: c.gpointer) callconv(.c) c.gboolean {
+    const self = staticFrom(data);
+    self.hidden_frames +|= 1;
+    if (self.hidden_frames < hide_frames and !self.closing and !self.suspended) return c.source_continue;
+    self.hide_tick = 0;
+    if (self.closing) return c.source_remove;
+    if (self.tracker) |tracker| tracker.restart.store(true, .release);
+    // A panel hidden by its owner meanwhile is captured afresh when it is shown again.
+    if (!self.suspended) self.tick();
+    return c.source_remove;
 }
 
 fn showPanel(self: *Static) void {
@@ -553,24 +681,71 @@ test "a move only shifts the blur, with no fade, and the window is looked for ag
     try testing.expectEqual([2]i32{ 40, 50 }, found.window);
     try testing.expectEqual(0, found.fading);
     try testing.expect(static.moving);
-    try testing.expect(static.watch_until > c.g_get_monotonic_time());
     try testing.expect(static.blurring.?.pending != 0);
 
     static.arrived(.unchanged);
     try testing.expect(!static.moving);
 }
 
-test "the pointer leaving the panel watches for a drag until it comes back" {
+test "a ground changed out of sight hides the panel for a few frames before the screen is captured afresh" {
     var fixture: Fixture = undefined;
     try fixture.create();
     defer fixture.destroy();
     const static = fixture.static;
 
-    onLeave(undefined, static);
-    try testing.expect(static.away);
-    try testing.expect(static.watch_until - c.g_get_monotonic_time() > watch_moved_us);
+    static.arrived(delivered(true));
+    static.arrived(.recapture);
 
-    onEnter(undefined, 0, 0, static);
+    try testing.expectApproxEqAbs(waiting_opacity, c.gtk_widget_get_opacity(fixture.panel), 1.0 / 255.0);
+    try testing.expect(static.hide_tick != 0);
+    try testing.expect(!static.backdrop.fresh);
+    // Nothing is looked at until sway has drawn the panel hidden.
+    try testing.expectEqual(0, static.blurring.?.pending);
+    static.tick();
+    try testing.expect(!static.refreshing);
+}
+
+test "sway telling of a change brings the next look forward, also while one runs" {
+    var fixture: Fixture = undefined;
+    try fixture.create();
+    defer fixture.destroy();
+    const static = fixture.static;
+
+    static.arrived(delivered(true));
+    static.refreshing = true;
+    static.nudge();
+    try testing.expect(static.nudged);
+    static.arrived(.unchanged);
+    try testing.expect(!static.nudged);
+    try testing.expect(static.blurring.?.pending != 0);
+}
+
+test "a moving window is looked for half a frame after the last look, and no sooner than 3ms" {
+    try testing.expectEqual(8, halfFrameMs(16_667));
+    try testing.expectEqual(3, halfFrameMs(6_944));
+    try testing.expectEqual(3, halfFrameMs(4_166));
+}
+
+test "the pointer leaving from inside the panel watches for a drag until it comes back, and across its edge does not" {
+    var fixture: Fixture = undefined;
+    try fixture.create();
+    defer fixture.destroy();
+    const static = fixture.static;
+    const size: [2]f64 = .{ 400, 200 };
+
+    try testing.expect(insideOf(.{ 200, 100 }, size));
+    try testing.expect(!insideOf(.{ 398, 100 }, size));
+    try testing.expect(!insideOf(.{ 200, 3 }, size));
+
+    // An unallocated panel has no inside, so leaving it watches for nothing.
+    onPointer(undefined, 200, 100, static);
+    onLeave(undefined, static);
+    try testing.expect(!static.away);
+    try testing.expectEqual(0, static.watch_until);
+
+    static.away = true;
+    static.watch(watch_away_us);
+    onPointer(undefined, 5, 5, static);
     try testing.expect(!static.away);
     try testing.expectEqual(0, static.watch_until);
 }
