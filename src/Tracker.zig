@@ -152,7 +152,8 @@ const Kept = struct {
 
 const Located = union(enum) { unreadable, missing, found: Spot };
 
-const Tree = struct { root: std.json.Value, windows: []const sway.Window, reply: []const u8 };
+/// A `get_tree` reply, with its windows parsed.
+const Tree = struct { windows: []const sway.Window, reply: []const u8 };
 
 gpa: Allocator,
 io: std.Io,
@@ -414,7 +415,7 @@ fn readTree(self: *Tracker, arena: Allocator) ?Tree {
     };
     var found: std.ArrayList(sway.Window) = .empty;
     sway.collect(arena, root, self.identity.staying_mark, &found) catch return null;
-    return .{ .root = root, .windows = found.items, .reply = reply };
+    return .{ .windows = found.items, .reply = reply };
 }
 
 fn closing(self: *Tracker, rect: box.Box) ?box.Box {
@@ -468,18 +469,13 @@ fn inspect(self: *Tracker) Located {
     defer arena.deinit();
 
     const tree = self.readTree(arena.allocator()) orelse return .unreadable;
-    const window = sway.rectOfPid(tree.windows, std.c.getpid()) orelse return .missing;
-    const output = sway.outputAt(
-        tree.root,
-        window.x + @divTrunc(window.width, 2),
-        window.y + @divTrunc(window.height, 2),
-    ) orelse return .missing;
+    const found = sway.place(arena.allocator(), tree.reply, std.c.getpid()) orelse return .missing;
     var spot: Spot = .{
-        .window = window,
-        .output = .of(output.name, output.rect),
-        .covered = sway.closingOver(tree.windows, std.c.getpid(), self.identity.app_id, output.rect) != null,
+        .window = found.window,
+        .output = .of(found.output.name, found.output.rect),
+        .covered = sway.closingOver(tree.windows, std.c.getpid(), self.identity.app_id, found.output.rect) != null,
     };
-    if (sway.place(arena.allocator(), tree.reply, std.c.getpid())) |found| self.know(&spot, found);
+    self.know(&spot, found);
     return .{ .found = spot };
 }
 
@@ -491,8 +487,8 @@ fn awaitRedraw(self: *Tracker, rect: box.Box) void {
     if (span.width == 0 or span.height == 0) return;
     const area = logicalOf(screen, span);
 
-    const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + redraw_wait_ms;
-    while (std.Io.Clock.awake.now(self.io).toMilliseconds() < deadline) {
+    const deadline = self.now() + redraw_wait_ms;
+    while (self.now() < deadline) {
         const output = self.outputOf(screen) orelse return;
         const frame = shot.grabArea(output, area) orelse return;
         const current = blk: {
@@ -502,8 +498,7 @@ fn awaitRedraw(self: *Tracker, rect: box.Box) void {
         defer current.deinit(self.gpa);
 
         if (!differs(reference, current, span)) continue;
-        const none: blur.Span = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
-        _ = blur.mend(self.gpa, reference, current, .{ span.x, span.y }, none, .known) catch {};
+        _ = blur.mend(self.gpa, reference, current, .{ span.x, span.y }, no_blocks, .known) catch {};
         return;
     }
 }
@@ -526,10 +521,9 @@ fn track(self: *Tracker, spot: Spot, fresh: bool) Outcome {
     const hole = blocksOf(screen, reference, spot.window, 0);
     const band = blocksOf(screen, reference, spot.window.unite(self.window), capture_margin);
     // Another workspace, or a new wallpaper, changed all of the screen: it is captured whole, once.
-    const everything: blur.Span = .{ .x = 0, .y = 0, .width = reference.width, .height = reference.height };
     const elsewhere = !std.mem.eql(u8, spot.workspace.name(), self.workspace_seen.name());
     const far = same and !fresh and (elsewhere or self.stale_far);
-    const span = if (far) everything else band;
+    const span = if (far) reference.span() else band;
     if (span.width == 0 or span.height == 0) return failed;
     if (far and elsewhere) self.io.sleep(.fromMilliseconds(workspace_draw_ms), .awake) catch {};
     const area = logicalOf(screen, span);
@@ -590,8 +584,7 @@ fn compose(self: *Tracker, spot: Spot, screen: Screen, span: blur.Span, hole: bl
     const ground = self.groundOf(screen);
     var replaced = false;
     if (ground) |found| {
-        const everything: blur.Span = .{ .x = 0, .y = 0, .width = reference.width, .height = reference.height };
-        const area = if (whole) everything else span;
+        const area = if (whole) reference.span() else span;
         // A capture taken with the window hidden sees the ground under it too.
         const unseen: ?blur.Span = if (clean) null else hole;
         // This window is no ground, unless it was hidden.
@@ -633,7 +626,7 @@ fn compose(self: *Tracker, spot: Spot, screen: Screen, span: blur.Span, hole: bl
     }
     const unfillable = if (std.meta.eql(hole, self.unfillable_hole)) self.unfillable else 0;
     const wanted = outOfSight(filled.unknown, unfillable, hole.width * hole.height, replaced);
-    return .{ .changed = filled.changed, .recapture = wanted and !clean and self.mayRecapture(replaced) };
+    return .{ .changed = filled.changed, .recapture = wanted and !clean and self.recaptures.ask(self.now(), replaced) };
 }
 
 /// Whether ground out of sight is worth a look with the window hidden: a
@@ -643,10 +636,6 @@ fn compose(self: *Tracker, spot: Spot, screen: Screen, span: blur.Span, hole: bl
 fn outOfSight(unknown: usize, unfillable: usize, hidden_blocks: usize, replaced: bool) bool {
     const owed = unknown -| unfillable;
     return owed > 0 and (replaced or owed * 10 >= hidden_blocks);
-}
-
-fn mayRecapture(self: *Tracker, changed: bool) bool {
-    return self.recaptures.ask(self.now(), changed);
 }
 
 /// How often a capture with the window hidden was given. A ground that keeps
@@ -714,7 +703,7 @@ fn relative(rect: box.Box, origin: box.Box) box.Box {
 /// Blurs `reference` where it changed, within `changed`, or all of it when null.
 fn blurred(self: *Tracker, screen: Screen, window: box.Box, fresh: bool, changed: ?blur.Span) ?Outcome {
     const reference = self.reference.?;
-    const whole: blur.Span = .{ .x = 0, .y = 0, .width = reference.width, .height = reference.height };
+    const whole = reference.span();
     const area = logicalOf(screen, whole);
 
     if (changed != null and self.kept.len == reference.values.len) {

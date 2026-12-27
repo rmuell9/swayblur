@@ -1,5 +1,6 @@
 const std = @import("std");
 
+/// A rectangle in sway's layout coordinates.
 pub const Box = struct {
     x: i32,
     y: i32,
@@ -8,16 +9,6 @@ pub const Box = struct {
 
     pub fn empty(self: Box) bool {
         return self.width <= 0 or self.height <= 0;
-    }
-
-    fn area(self: Box) i64 {
-        if (self.empty()) return 0;
-        return @as(i64, self.width) * @as(i64, self.height);
-    }
-
-    fn holds(self: Box, x: i32, y: i32) bool {
-        return self.x <= x and x < self.x + self.width and
-            self.y <= y and y < self.y + self.height;
     }
 
     pub fn meets(self: Box, other: Box) bool {

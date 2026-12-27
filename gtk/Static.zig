@@ -92,32 +92,27 @@ pub const Hook = struct {
 
 // The worker reads only `tracker` and `options`, which stay put while it runs.
 const Blurring = struct {
-    pub const Member = *Static;
-    pub const Work = void;
+    pub const Owner = Static;
     pub const Result = Tracker.Outcome;
 
-    pub fn begin(owner: *anyopaque) void {
-        staticFrom(owner).tick();
+    pub fn begin(static: *Static) void {
+        static.tick();
     }
 
-    pub fn produce(static: Member, _: Allocator, _: Work) Result {
+    pub fn produce(static: *Static) Result {
         static.emit(.worker_began);
         defer static.emit(.worker_ended);
         return static.tracker.?.step();
     }
 
-    pub fn discard(_: Member, _: Allocator, _: Work) void {}
-
-    pub fn release(_: Member, gpa: Allocator, result: Result) void {
+    pub fn release(gpa: Allocator, result: Result) void {
         result.deinit(gpa);
     }
 
-    pub fn accept(owner: *anyopaque, _: usize, static: Member, result: Result) void {
-        defer release(static, static.gpa, result);
-        staticFrom(owner).arrived(result);
+    pub fn accept(static: *Static, result: Result) void {
+        defer result.deinit(static.gpa);
+        static.arrived(result);
     }
-
-    pub fn settle(_: *anyopaque) void {}
 };
 
 gpa: Allocator,
@@ -242,7 +237,7 @@ pub fn layout(self: *Static, height: c_int) void {
 
 fn hurry(self: *Static) void {
     if (self.closing or !self.live) return;
-    if (self.blurring) |*runner| if (runner.pending != 0) runner.after(self, 0);
+    if (self.blurring) |*runner| if (runner.pending != 0) runner.after(0);
 }
 
 fn watch(self: *Static, length_us: i64) void {
@@ -304,7 +299,7 @@ fn start(self: *Static) void {
         return self.drop();
     };
     self.tracker = tracker;
-    self.blurring = .{ .gpa = self.gpa, .io = self.io };
+    self.blurring = .{ .gpa = self.gpa, .io = self.io, .owner = self };
     self.listen();
     self.tick();
 }
@@ -362,7 +357,7 @@ fn tick(self: *Static) void {
     if (self.tracker == null) return;
     const runner = if (self.blurring) |*found| found else return;
 
-    if (runner.spawn(self, 0, self, runner.current(), {})) {
+    if (runner.spawn()) {
         self.refreshing = true;
         self.step_era = self.era;
         return;
@@ -418,15 +413,15 @@ fn scheduleRefresh(self: *Static) void {
     if (self.closing or self.suspended or !self.live or self.hide_tick != 0) return;
     const runner = if (self.blurring) |*runner| runner else return;
     if (!self.backdrop.fresh) return self.tick();
-    if (self.moving) return runner.after(self, self.untilLook());
+    if (self.moving) return runner.after(self.untilLook());
     if (self.nudged) {
         self.nudged = false;
-        return runner.after(self, 0);
+        return runner.after(0);
     }
-    if (c.g_get_monotonic_time() < self.watch_until) return runner.after(self, watch_ms);
+    if (c.g_get_monotonic_time() < self.watch_until) return runner.after(watch_ms);
 
     const backoff = @as(c.guint, refresh_fast_ms) << @min(self.quiet, 4);
-    runner.after(self, @min(backoff, refresh_idle_ms));
+    runner.after(@min(backoff, refresh_idle_ms));
 }
 
 /// Milliseconds until the next look at a moving window: half a frame.
@@ -552,7 +547,7 @@ const Fixture = struct {
             .context = self,
             .call = &counted,
         }) orelse return error.OutOfMemory;
-        self.static.blurring = .{ .gpa = testing.allocator, .io = testing.io };
+        self.static.blurring = .{ .gpa = testing.allocator, .io = testing.io, .owner = self.static };
     }
 
     fn destroy(self: *Fixture) void {

@@ -1,5 +1,9 @@
 //! The few sway IPC queries the static blur needs: the outputs, the tree, and
 //! where in it a process's window sits.
+//!
+//! `place` reads a `get_tree` reply as it streams, for each look at the
+//! window; `collect` parses all of it, for the first one, which also needs to
+//! know of windows that are about to close.
 
 const std = @import("std");
 const box = @import("box.zig");
@@ -26,16 +30,16 @@ pub const Identity = struct {
     staying_mark: ?[]const u8 = null,
 };
 
+/// A window as `collect` finds it in a parsed tree.
 pub const Window = struct {
-    id: i64,
     pid: i32,
-    name: []const u8,
     app_id: []const u8,
     rect: box.Box,
     visible: bool,
     staying: bool = false,
 };
 
+/// Appends every window under `node`, depth first, floating ones after tiled.
 pub fn collect(
     arena: Allocator,
     node: std.json.Value,
@@ -65,15 +69,8 @@ fn windowOf(fields: std.json.ObjectMap, staying_mark: ?[]const u8) ?Window {
         else => return null,
     };
 
-    const id = switch (fields.get("id") orelse return null) {
-        .integer => |value| value,
-        else => return null,
-    };
-
     return .{
-        .id = id,
         .pid = std.math.cast(i32, pid) orelse return null,
-        .name = text(fields, "name"),
         .app_id = appId(fields),
         .rect = rectOf(fields),
         .visible = flag(fields, "visible"),
@@ -146,6 +143,7 @@ pub const Output = struct {
     rect: box.Box,
 };
 
+/// The output sway marks focused, from a `get_outputs` reply.
 pub fn focusedOutput(listed: std.json.Value) ?Output {
     const items = switch (listed) {
         .array => |array| array.items,
@@ -159,31 +157,6 @@ pub fn focusedOutput(listed: std.json.Value) ?Output {
         };
         if (!flag(fields, "focused")) continue;
         return .{ .name = text(fields, "name"), .rect = rectOf(fields) };
-    }
-    return null;
-}
-
-pub fn outputAt(listed: std.json.Value, x: i32, y: i32) ?Output {
-    const root = switch (listed) {
-        .object => |object| object,
-        else => return null,
-    };
-    const items = switch (root.get("nodes") orelse return null) {
-        .array => |array| array.items,
-        else => return null,
-    };
-
-    for (items) |item| {
-        const fields = switch (item) {
-            .object => |object| object,
-            else => continue,
-        };
-        if (!std.mem.eql(u8, text(fields, "type"), "output")) continue;
-        if (std.mem.startsWith(u8, text(fields, "name"), "__")) continue;
-        const rect = rectOf(fields);
-        if (x >= rect.x and y >= rect.y and x < rect.x + rect.width and y < rect.y + rect.height) {
-            return .{ .name = text(fields, "name"), .rect = rect };
-        }
     }
     return null;
 }
@@ -374,13 +347,6 @@ const Walk = struct {
     }
 };
 
-pub fn rectOfPid(windows: []const Window, pid: i32) ?box.Box {
-    for (windows) |window| {
-        if (window.pid == pid and !window.rect.empty()) return window.rect;
-    }
-    return null;
-}
-
 /// A visible window of the same application, other than `pid`'s, that will
 /// close and meets `rect`.
 pub fn closingOver(windows: []const Window, pid: i32, app_id: []const u8, rect: box.Box) ?box.Box {
@@ -557,7 +523,6 @@ test "the tree walk finds windows at any depth, floating ones too" {
     const found = walked(arena.allocator(), tree);
 
     try testing.expectEqual(3, found.len);
-    try testing.expectEqual(5, found[0].id);
     try testing.expectEqualStrings("org.kde.kfind", found[0].app_id);
     try testing.expectEqual(131633, found[0].pid);
     try testing.expectEqualStrings("XTerm", found[1].app_id);
@@ -603,35 +568,6 @@ test "the focused output is the one sway marks" {
     try testing.expectEqual(null, focusedOutput(none.value));
 }
 
-test "a point lies on the output whose rect holds it" {
-    const placed =
-        \\{"type":"root","nodes":[
-        \\ {"type":"output","name":"__i3","rect":{"x":0,"y":0,"width":4480,"height":1440}},
-        \\ {"type":"output","name":"DP-1","rect":{"x":0,"y":0,"width":2560,"height":1440}},
-        \\ {"type":"output","name":"HDMI-A-1","rect":{"x":2560,"y":0,"width":1920,"height":1080}}]}
-    ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, placed, .{});
-    defer parsed.deinit();
-
-    try testing.expectEqualStrings("DP-1", outputAt(parsed.value, 2559, 1439).?.name);
-    try testing.expectEqualStrings("HDMI-A-1", outputAt(parsed.value, 2560, 0).?.name);
-    try testing.expectEqual(null, outputAt(parsed.value, 3000, 1200));
-}
-
-test "a window is found by its pid, and one with no rectangle is passed over" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-
-    const found = walked(arena.allocator(),
-        \\{"type":"workspace","nodes":[
-        \\  {"id":1,"app_id":"a","pid":42,"rect":{"x":0,"y":0,"width":0,"height":0}},
-        \\  {"id":2,"app_id":"a","pid":42,"rect":{"x":5,"y":6,"width":7,"height":8}}
-        \\]}
-    );
-    try testing.expectEqual(box.Box{ .x = 5, .y = 6, .width = 7, .height = 8 }, rectOfPid(found, 42).?);
-    try testing.expectEqual(null, rectOfPid(found, 43));
-}
-
 test "a visible window of the same app that will close counts as closing over what it meets" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -657,7 +593,7 @@ test "a visible window of the same app that will close counts as closing over wh
     try testing.expectEqual(null, closingOver(found.items, 99, "browserselect", over));
 }
 
-test "a window's place is read straight from the tree, the same as from the parsed tree" {
+test "a window's place is its first window with a rectangle, on the output under its middle" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const source =
@@ -677,16 +613,12 @@ test "a window's place is read straight from the tree, the same as from the pars
         \\]}
     ;
 
+    // The empty one of pid 42 is passed over, and its middle lies past the
+    // edge of DP-1; the pseudo-output __i3 holds every point but is no output.
     const found = place(arena.allocator(), source, 42).?;
     try testing.expectEqual(box.Box{ .x = 2400, .y = 100, .width = 400, .height = 300 }, found.window);
     try testing.expectEqualStrings("HDMI-A-1", found.output.name);
     try testing.expectEqual(2560, found.output.rect.x);
-
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), source, .{});
-    var windows: std.ArrayList(Window) = .empty;
-    try collect(arena.allocator(), parsed, null, &windows);
-    try testing.expectEqual(rectOfPid(windows.items, 42).?, found.window);
-    try testing.expectEqualStrings(outputAt(parsed, 2600, 250).?.name, found.output.name);
 
     try testing.expectEqual(box.Box{ .x = 0, .y = 0, .width = 800, .height = 600 }, place(arena.allocator(), source, 10).?.window);
     try testing.expectEqual(null, place(arena.allocator(), source, 99));

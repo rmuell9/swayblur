@@ -73,12 +73,6 @@ pub const Ground = struct {
         return .{ .values = values, .known = known };
     }
 
-    pub fn clone(self: Ground, gpa: Allocator) Allocator.Error!Ground {
-        const values = try gpa.dupe(f32, self.values);
-        errdefer gpa.free(values);
-        return .{ .values = values, .known = try gpa.dupe(bool, self.known) };
-    }
-
     pub fn deinit(self: Ground, gpa: Allocator) void {
         gpa.free(self.values);
         gpa.free(self.known);
@@ -134,8 +128,7 @@ pub fn learn(ground: Ground, image: blur.Image, span: Span, hole: ?Span, grid: G
 pub const Filled = struct {
     /// The blocks that changed, if any did.
     changed: ?Span = null,
-    /// Blocks that only the ground could fill, and of those, the ones whose ground is unknown.
-    bare: usize = 0,
+    /// Blocks that only the ground could fill, and whose ground is unknown.
     unknown: usize = 0,
 };
 
@@ -169,7 +162,6 @@ pub fn fill(image: blur.Image, hole: Span, grid: Grid, layers: []const Layer, gr
                 const frame = layer.frame orelse continue;
                 value = sample(frame, layer.content, grid.bounds(x, y));
             } else {
-                filled.bare += 1;
                 const found = ground orelse {
                     filled.unknown += 1;
                     continue;
@@ -279,7 +271,6 @@ test "a hole is filled with the topmost window over each block, and the ground w
     // Block (5,5) has no window over it and a known ground; block (4,5) an unknown one.
     try testing.expectEqualSlices(f32, &.{ 100, 100, 100 }, values[(5 * 10 + 5) * 3 ..][0..3]);
     try testing.expectEqualSlices(f32, &.{ 7, 7, 7 }, values[(5 * 10 + 4) * 3 ..][0..3]);
-    try testing.expectEqual(20, filled.bare);
     try testing.expectEqual(19, filled.unknown);
     try testing.expectEqual(Span{ .x = 0, .y = 0, .width = 6, .height = 6 }, filled.changed.?);
 
@@ -302,7 +293,7 @@ test "a window that could not be captured leaves its blocks as they were, and hi
     const filled = fill(image, .{ .x = 0, .y = 0, .width = 4, .height = 4 }, .{ .block = .{ 4, 4 } }, &layers, null);
     try testing.expectEqualSlices(f32, &.{ 7, 7, 7 }, values[0..3]);
     try testing.expectEqualSlices(f32, &.{ 255, 0, 0 }, values[(3 * 4 + 3) * 3 ..][0..3]);
-    try testing.expectEqual(0, filled.bare);
+    try testing.expectEqual(0, filled.unknown);
 }
 
 test "a window captured at twice the scale is averaged over each block, and its title takes the nearest content" {

@@ -1,4 +1,12 @@
-//! Runs a job on a worker and hands its result back on the GLib main loop.
+//! Runs a job on a worker and hands its result back on the GLib main loop,
+//! and times when the next run begins.
+//!
+//! `Job` declares:
+//!   - `Owner`, the type the runner works for, and `Result`, what a run gives;
+//!   - `produce(*Owner) Result`, the work, on the worker;
+//!   - `accept(*Owner, Result)`, on the main loop, which takes the result over;
+//!   - `release(Allocator, Result)`, which frees a result left undelivered;
+//!   - `begin(*Owner)`, on the main loop when a wait set by `after` ends.
 
 const std = @import("std");
 const c = @import("c.zig");
@@ -12,34 +20,25 @@ pub fn Runner(comptime Job: type) type {
 
         const Delivery = struct {
             node: std.DoublyLinkedList.Node = .{},
-            at: usize,
-            member: Job.Member,
-            generation: u64,
             result: Job.Result = undefined,
         };
 
         gpa: Allocator,
         io: std.Io,
+        owner: *Job.Owner,
         group: std.Io.Group = .init,
-        generation: std.atomic.Value(u64) = .init(0),
-        owner: ?*anyopaque = null,
+        /// The wait `after` set, 0 when none is.
         pending: c.guint = 0,
         stopping: bool = false,
+        /// Results finished on a worker, waiting for the main loop.
         guard: std.Io.Mutex = .init,
         delivered: std.DoublyLinkedList = .{},
+        /// The idle source that hands `delivered` over, 0 when none is.
         posted: c.guint = 0,
 
-        pub fn bump(self: *Self) u64 {
-            return self.generation.fetchAdd(1, .monotonic) + 1;
-        }
-
-        pub fn current(self: *Self) u64 {
-            return self.generation.load(.monotonic);
-        }
-
-        pub fn after(self: *Self, owner: *anyopaque, milliseconds: c.guint) void {
+        /// Calls `Job.begin` in `milliseconds`, in place of a call still waiting.
+        pub fn after(self: *Self, milliseconds: c.guint) void {
             self.cancel();
-            self.owner = owner;
             self.pending = c.g_timeout_add(milliseconds, &onTimeout, self);
         }
 
@@ -49,29 +48,23 @@ pub fn Runner(comptime Job: type) type {
             self.pending = 0;
         }
 
-        pub fn spawn(
-            self: *Self,
-            owner: *anyopaque,
-            at: usize,
-            member: Job.Member,
-            generation: u64,
-            work: Job.Work,
-        ) bool {
+        /// Runs `Job.produce` on a worker; false when it cannot be started.
+        pub fn spawn(self: *Self) bool {
             const delivery = self.gpa.create(Delivery) catch {
-                log.warn("cannot start job {d}: out of memory", .{at});
+                log.warn("cannot start a job: out of memory", .{});
                 return false;
             };
-            delivery.* = .{ .at = at, .member = member, .generation = generation };
-            self.owner = owner;
+            delivery.* = .{};
 
-            self.group.concurrent(self.io, task, .{ self, delivery, work }) catch |err| {
+            self.group.concurrent(self.io, task, .{ self, delivery }) catch |err| {
                 self.gpa.destroy(delivery);
-                log.warn("cannot start job {d}: {t}", .{ at, err });
+                log.warn("cannot start a job: {t}", .{err});
                 return false;
             };
             return true;
         }
 
+        /// Waits for a run still going and drops every result not yet accepted.
         pub fn stop(self: *Self) void {
             self.stopping = true;
             self.cancel();
@@ -81,20 +74,14 @@ pub fn Runner(comptime Job: type) type {
             var taken = self.take();
             while (taken.popFirst()) |node| {
                 const delivery = deliveryOf(node);
-                Job.release(delivery.member, self.gpa, delivery.result);
+                Job.release(self.gpa, delivery.result);
                 self.gpa.destroy(delivery);
             }
         }
 
-        fn task(self: *Self, delivery: *Delivery, work: Job.Work) void {
-            const member = delivery.member;
-            defer Job.discard(member, self.gpa, work);
-
+        fn task(self: *Self, delivery: *Delivery) void {
             std.Io.checkCancel(self.io) catch return self.gpa.destroy(delivery);
-            // A newer generation began while this waited, so its result would be dropped.
-            if (delivery.generation != self.current()) return self.gpa.destroy(delivery);
-
-            delivery.result = Job.produce(member, self.gpa, work);
+            delivery.result = Job.produce(self.owner);
             self.post(delivery);
         }
 
@@ -123,32 +110,57 @@ pub fn Runner(comptime Job: type) type {
         fn onTimeout(data: c.gpointer) callconv(.c) c.gboolean {
             const self: *Self = @ptrCast(@alignCast(data.?));
             self.pending = 0;
-
-            const owner = self.owner orelse return c.source_remove;
-            if (!self.stopping) Job.begin(owner);
+            if (!self.stopping) Job.begin(self.owner);
             return c.source_remove;
         }
 
         fn onDelivered(data: c.gpointer) callconv(.c) c.gboolean {
             const self: *Self = @ptrCast(@alignCast(data.?));
             var taken = self.take();
-            var accepted = false;
-
             while (taken.popFirst()) |node| {
                 const delivery = deliveryOf(node);
                 defer self.gpa.destroy(delivery);
-
-                if (delivery.generation != self.current()) {
-                    Job.release(delivery.member, self.gpa, delivery.result);
-                    continue;
-                }
-
-                Job.accept(self.owner.?, delivery.at, delivery.member, delivery.result);
-                accepted = true;
+                Job.accept(self.owner, delivery.result);
             }
-
-            if (accepted) Job.settle(self.owner.?);
             return c.source_remove;
         }
     };
+}
+
+const testing = std.testing;
+
+extern fn g_main_context_iteration(context: ?*anyopaque, may_block: c.gboolean) c.gboolean;
+
+const Counting = struct {
+    const Owner = struct { begun: u32 = 0, accepted: ?u32 = null };
+    const Result = u32;
+
+    fn produce(_: *Owner) Result {
+        return 42;
+    }
+
+    fn accept(owner: *Owner, result: Result) void {
+        owner.accepted = result;
+    }
+
+    fn release(_: Allocator, _: Result) void {}
+
+    fn begin(owner: *Owner) void {
+        owner.begun += 1;
+    }
+};
+
+test "a run's result is handed back on the main loop, and a wait ends in a begin" {
+    var owner: Counting.Owner = .{};
+    var runner: Runner(Counting) = .{ .gpa = testing.allocator, .io = testing.io, .owner = &owner };
+    defer runner.stop();
+
+    try testing.expect(runner.spawn());
+    while (owner.accepted == null) _ = g_main_context_iteration(null, c.TRUE);
+    try testing.expectEqual(42, owner.accepted.?);
+
+    runner.after(0);
+    try testing.expect(runner.pending != 0);
+    while (owner.begun == 0) _ = g_main_context_iteration(null, c.TRUE);
+    try testing.expectEqual(0, runner.pending);
 }

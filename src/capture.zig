@@ -60,14 +60,6 @@ const Pending = struct {
     described: bool = false,
     copied: bool = false,
     broken: bool = false,
-
-    fn ready(self: Pending) bool {
-        return self.copied;
-    }
-
-    fn sized(self: Pending) bool {
-        return self.described;
-    }
 };
 
 fn readable(pending: Pending) bool {
@@ -78,28 +70,39 @@ fn readable(pending: Pending) bool {
     return @as(u64, pending.stride) * pending.height <= std.math.maxInt(i32);
 }
 
+/// An ext-foreign-toplevel identifier, kept in place. Sway's are far shorter
+/// than `max`; a longer one is cut short, and never asked for.
+const Identifier = struct {
+    const max = 64;
+
+    bytes: [max]u8 = undefined,
+    len: usize = 0,
+
+    fn of(text: []const u8) Identifier {
+        var made: Identifier = .{ .len = @min(text.len, max) };
+        @memcpy(made.bytes[0..made.len], text[0..made.len]);
+        return made;
+    }
+
+    fn slice(self: *const Identifier) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// A window the compositor tells of, by its ext-foreign-toplevel identifier.
 const Toplevel = struct {
     owner: *Capture,
     proxy: *wl.Proxy,
-    identifier: [identifier_max]u8 = undefined,
-    identifier_len: usize = 0,
+    identifier: Identifier = .{},
     closed: bool = false,
-
-    fn named(self: *const Toplevel) []const u8 {
-        return self.identifier[0..self.identifier_len];
-    }
 };
-
-const identifier_max = 64;
 
 /// One window captured again each time it changes, into a buffer of its own.
 /// A frame is asked for ahead: the compositor answers it once the window
 /// changes, and until `again` nothing more is copied.
 pub const Watch = struct {
     owner: *Capture,
-    identifier: [identifier_max]u8 = undefined,
-    identifier_len: usize = 0,
+    identifier: Identifier,
     source: *wl.Proxy,
     session: *wl.Proxy,
     /// What the compositor last said the buffer must be.
@@ -118,18 +121,6 @@ pub const Watch = struct {
     fresh: bool = false,
     /// Asked for since the last sweep.
     wanted: bool = true,
-
-    fn named(self: *const Watch) []const u8 {
-        return self.identifier[0..self.identifier_len];
-    }
-
-    fn isDescribed(self: *const Watch) bool {
-        return self.described;
-    }
-
-    fn isCopied(self: *const Watch) bool {
-        return self.copied;
-    }
 
     /// The window as last captured; it stays put until `again`.
     pub fn image(self: *const Watch) ?Frame {
@@ -300,9 +291,9 @@ pub const Capture = struct {
     /// at once the first time, then as it was at its last change. Null when
     /// it cannot be captured.
     pub fn watch(self: *Capture, identifier: []const u8) ?*Watch {
-        if (!self.watchesWindows() or identifier.len == 0 or identifier.len > identifier_max) return null;
+        if (!self.watchesWindows() or identifier.len == 0 or identifier.len > Identifier.max) return null;
         for (self.watches.items, 0..) |found, index| {
-            if (!std.mem.eql(u8, found.named(), identifier)) continue;
+            if (!std.mem.eql(u8, found.identifier.slice(), identifier)) continue;
             found.wanted = true;
             if (!found.broken and !found.stopped and found.whole) return found;
             // A window resized or closed starts over, so its first frame comes at once.
@@ -310,8 +301,7 @@ pub const Capture = struct {
             _ = self.watches.swapRemove(index);
             break;
         }
-        const made = self.begin(identifier) catch return null;
-        return made;
+        return self.begin(identifier) catch null;
     }
 
     /// Lets go of every window not asked for since the last sweep.
@@ -331,7 +321,7 @@ pub const Capture = struct {
 
     fn toplevelNamed(self: *Capture, identifier: []const u8) ?*Toplevel {
         for (self.toplevels.items) |toplevel| {
-            if (!toplevel.closed and std.mem.eql(u8, toplevel.named(), identifier)) return toplevel;
+            if (!toplevel.closed and std.mem.eql(u8, toplevel.identifier.slice(), identifier)) return toplevel;
         }
         return null;
     }
@@ -355,20 +345,18 @@ pub const Capture = struct {
             imagecopy.destroySource(source);
             return error.Unavailable;
         };
-        made.* = .{ .owner = self, .source = source, .session = session };
-        @memcpy(made.identifier[0..identifier.len], identifier);
-        made.identifier_len = identifier.len;
+        made.* = .{ .owner = self, .identifier = .of(identifier), .source = source, .session = session };
         _ = wl.wl_proxy_add_listener(session, @ptrCast(&session_listener), made);
         errdefer made.destroy();
 
-        if (!self.wait(made, Watch.isDescribed)) return error.Unavailable;
+        if (!self.wait(made, .described)) return error.Unavailable;
         const format = made.format orelse return error.Unavailable;
         const pending: Pending = .{ .format = format, .width = made.width, .height = made.height, .stride = made.width * 4 };
         if (!readable(pending)) return error.Unavailable;
         made.kept = try self.allocate(self.shm.?, pending);
 
         made.request(true);
-        if (!self.wait(made, Watch.isCopied)) return error.Unavailable;
+        if (!self.wait(made, .copied)) return error.Unavailable;
         made.whole = true;
         made.fresh = false;
         made.again();
@@ -377,10 +365,12 @@ pub const Capture = struct {
         return made;
     }
 
-    fn wait(self: *Capture, made: *Watch, done: *const fn (*const Watch) bool) bool {
+    /// Reads the connection until the compositor sets `flag` on `made`, for
+    /// `frame_timeout_ms` at most; false if the window cannot be captured.
+    fn wait(self: *Capture, made: *Watch, comptime flag: std.meta.FieldEnum(Watch)) bool {
         const clock: std.Io.Clock = .awake;
         const deadline = clock.now(self.io).addDuration(.fromMilliseconds(frame_timeout_ms));
-        while (!done(made)) {
+        while (!@field(made, @tagName(flag))) {
             if (made.broken or made.stopped) return false;
             const left = clock.now(self.io).durationTo(deadline).toMilliseconds();
             if (left <= 0) return false;
@@ -440,7 +430,7 @@ pub const Capture = struct {
         self.link.adopt(frame);
         _ = wl.wl_proxy_add_listener(frame, @ptrCast(&frame_listener), &pending);
 
-        if (!self.until(&pending, Pending.sized)) return error.Unavailable;
+        if (!self.until(&pending, .described)) return error.Unavailable;
 
         if (!readable(pending)) {
             log.warn("the compositor offered a {d}x{d} frame with a stride of {d} in format {x}", .{
@@ -456,7 +446,7 @@ pub const Capture = struct {
         errdefer if (area == null) std.posix.munmap(kept.pixels);
 
         screencopy.copy(frame, kept.buffer);
-        if (!self.until(&pending, Pending.ready)) return error.Unavailable;
+        if (!self.until(&pending, .copied)) return error.Unavailable;
 
         return .{
             .format = @fromBackingInt(pending.format),
@@ -530,11 +520,13 @@ pub const Capture = struct {
         );
     }
 
-    fn until(self: *Capture, pending: *Pending, done: *const fn (Pending) bool) bool {
+    /// Reads the connection until the compositor sets `flag` on `pending`, for
+    /// `frame_timeout_ms` at most; false, with a warning, if it never does.
+    fn until(self: *Capture, pending: *Pending, comptime flag: std.meta.FieldEnum(Pending)) bool {
         const clock: std.Io.Clock = .awake;
         const deadline = clock.now(self.io).addDuration(.fromMilliseconds(frame_timeout_ms));
 
-        while (!done(pending.*) and !pending.broken) {
+        while (!@field(pending, @tagName(flag)) and !pending.broken) {
             const left = clock.now(self.io).durationTo(deadline).toMilliseconds();
             const outcome: wl.Ready = if (left > 0) self.link.pump(@intCast(left)) else .timeout;
 
@@ -792,9 +784,7 @@ fn onToplevelText(_: ?*anyopaque, _: *wl.Proxy, _: [*:0]const u8) callconv(.c) v
 
 fn onToplevelIdentifier(data: ?*anyopaque, _: *wl.Proxy, identifier: [*:0]const u8) callconv(.c) void {
     const self: *Toplevel = @ptrCast(@alignCast(data.?));
-    const text = std.mem.span(identifier);
-    self.identifier_len = @min(text.len, identifier_max);
-    @memcpy(self.identifier[0..self.identifier_len], text[0..self.identifier_len]);
+    self.identifier = .of(std.mem.span(identifier));
 }
 
 const handle_listener: imagecopy.HandleListener = .{

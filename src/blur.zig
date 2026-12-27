@@ -7,6 +7,8 @@ const Allocator = std.mem.Allocator;
 // safe release build the checks cost more than the work they guard.
 const checked = builtin.mode == .debug;
 
+/// The blur is `passes` box filters `box_width` wide, run across and then
+/// down, which comes close to a gaussian.
 pub const box_width = 13;
 pub const passes = 3;
 
@@ -14,17 +16,24 @@ const reach = box_width / 2;
 
 const Rgb = @Vector(3, f32);
 
+/// Captured pixels as the compositor laid them out: 32 bits each, with the
+/// output's transform still to be undone.
 pub const Frame = struct {
     pixels: []const u8,
     width: usize,
     height: usize,
     stride: usize,
+    /// Red sits in the low byte instead of the third.
     swapped: bool = false,
+    /// Rows run bottom to top.
     inverted: bool = false,
+    /// Quarter turns of the output, as `wl_output.transform` gives them.
     quarters: u2 = 0,
+    /// The output is mirrored, as the flipped transforms are.
     flipped: bool = false,
 };
 
+/// An upright image as RGB triples of floats, row by row.
 pub const Image = struct {
     width: usize,
     height: usize,
@@ -32,6 +41,11 @@ pub const Image = struct {
 
     pub fn deinit(self: Image, gpa: Allocator) void {
         gpa.free(self.values);
+    }
+
+    /// All of the image.
+    pub fn span(self: Image) Span {
+        return .{ .x = 0, .y = 0, .width = self.width, .height = self.height };
     }
 };
 
@@ -61,6 +75,7 @@ const Axis = struct {
     }
 };
 
+/// Turns `frame` upright and averages each block of `factor` by `factor` pixels into one.
 pub fn shrink(gpa: Allocator, frame: Frame, factor: usize) Allocator.Error!Image {
     return shrinkAround(gpa, frame, factor, null);
 }
@@ -128,6 +143,7 @@ pub fn shrinkAround(gpa: Allocator, frame: Frame, factor: usize, skip: ?Span) Al
     return .{ .width = across, .height = down, .values = values };
 }
 
+/// Blurs `image` in place; at its edges the edge pixels repeat.
 pub fn blur(gpa: Allocator, image: Image) Allocator.Error!void {
     if (image.width == 0 or image.height == 0) return;
 
@@ -153,13 +169,13 @@ pub fn blur(gpa: Allocator, image: Image) Allocator.Error!void {
 /// into `out`, which holds all of `image` blurred and packed, and returns that
 /// part. What lies farther away cannot have changed, so it is left alone.
 pub fn blurArea(gpa: Allocator, image: Image, changed: Span, out: []u8) Allocator.Error!Span {
-    const whole: Span = .{ .x = 0, .y = 0, .width = image.width, .height = image.height };
+    const whole = image.span();
     const reached = changed.grown(spread).within(whole);
     // A pixel at the edge of `reached` reads up to `spread` beyond it, where
     // the blur of the cropped part matches the whole one; at the image's own
     // edges both repeat the edge.
-    const read = reached.grown(spread).within(whole);
     if (reached.width == 0 or reached.height == 0) return reached;
+    const read = reached.grown(spread).within(whole);
 
     const part = try crop(gpa, image, read);
     defer part.deinit(gpa);
@@ -175,8 +191,12 @@ fn packInto(image: Image, from: [2]usize, into: Span, out: []u8, out_width: usiz
     for (0..into.height) |row| {
         const source = image.values[((from[1] + row) * image.width + from[0]) * 3 ..][0 .. into.width * 3];
         const target = out[((into.y + row) * out_width + into.x) * 3 ..][0 .. into.width * 3];
-        for (target, source) |*byte, value| byte.* = @intFromFloat(std.math.clamp(@round(value), 0, 255));
+        for (target, source) |*byte, value| byte.* = toByte(value);
     }
+}
+
+fn toByte(value: f32) u8 {
+    return @intFromFloat(std.math.clamp(@round(value), 0, 255));
 }
 
 fn horizontal(line: []f32, padded: []f32) void {
@@ -222,13 +242,16 @@ fn vertical(source: []const f32, target: []f32, running: []f32, row_len: usize, 
     }
 }
 
+/// Packs all of `image` into `out` as 8-bit RGB.
 pub fn pack(image: Image, out: []u8) void {
     @setRuntimeSafety(checked);
-    for (out, image.values) |*byte, value| byte.* = @intFromFloat(std.math.clamp(@round(value), 0, 255));
+    for (out, image.values) |*byte, value| byte.* = toByte(value);
 }
 
+/// How far, in blocks, a change reaches through the blur.
 pub const spread = passes * reach;
 
+/// A rectangle of blocks of a shrunk image.
 pub const Span = struct {
     x: usize,
     y: usize,
@@ -275,9 +298,10 @@ pub const Span = struct {
     }
 };
 
-pub fn crop(gpa: Allocator, image: Image, span: Span) Allocator.Error!Image {
+/// A copy of the part of `image` within `area`.
+pub fn crop(gpa: Allocator, image: Image, wanted: Span) Allocator.Error!Image {
     @setRuntimeSafety(checked);
-    const area = span.clipped(image.width, image.height);
+    const area = wanted.clipped(image.width, image.height);
     const values = try gpa.alloc(f32, area.width * area.height * 3);
     for (0..area.height) |row| {
         const from = image.values[((area.y + row) * image.width + area.x) * 3 ..][0 .. area.width * 3];
@@ -286,6 +310,8 @@ pub fn crop(gpa: Allocator, image: Image, span: Span) Allocator.Error!Image {
     return .{ .width = area.width, .height = area.height, .values = values };
 }
 
+/// Whether the reference already held what lies in a hole, so that only the
+/// change along its edges is followed, or not, so that it is filled from them.
 pub const Hole = enum { known, unknown };
 
 const fade_rate = 0.2;
