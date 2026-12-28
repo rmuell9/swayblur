@@ -144,6 +144,22 @@ const View = struct {
     }
 };
 
+/// Where a window's content was found in its capture, kept while neither changes size.
+const Placed = struct {
+    identifier: [64]u8 = undefined,
+    identifier_len: usize = 0,
+    frame: [2]usize,
+    content: [2]i32,
+    located: scene.Located,
+
+    fn named(self: *const Placed) []const u8 {
+        return self.identifier[0..self.identifier_len];
+    }
+};
+
+/// The most windows whose placement is kept; the oldest is let go first.
+const placed_kept = 32;
+
 /// The ground of one output.
 const Kept = struct {
     output: Named,
@@ -179,6 +195,8 @@ views: std.ArrayList(View) = .empty,
 scene_seen: u64 = 0,
 /// Grounds, the one used last at the end.
 grounds: std.ArrayList(Kept) = .empty,
+/// Where the content of windows under this one lies in their captures.
+placements: std.ArrayList(Placed) = .empty,
 /// The workspace at the last capture.
 workspace_seen: Named = .{ .rect = nowhere },
 /// The screen away from the window no longer shows what is there, as after a
@@ -204,6 +222,7 @@ pub fn destroy(self: *Tracker) void {
     self.forget();
     for (self.grounds.items) |kept| kept.ground.deinit(self.gpa);
     self.grounds.deinit(self.gpa);
+    self.placements.deinit(self.gpa);
     self.views.deinit(self.gpa);
     self.link.close(self.io);
     if (self.shot) |found| found.close();
@@ -602,14 +621,22 @@ fn compose(self: *Tracker, spot: Spot, screen: Screen, span: blur.Span, hole: bl
     const hidden = logicalOf(screen, hole);
     var layers: std.ArrayList(scene.Layer) = .empty;
     var watched: std.ArrayList(*capture.Watch) = .empty;
-    for (spot.views) |view| {
+    for (spot.views, 0..) |*view, index| {
         if (!view.below or !relative(view.rect, origin).meets(hidden)) continue;
         var frame: ?blur.Frame = null;
+        var placement: scene.Placement = .{};
         if (shot.watch(view.named())) |watch| {
             if (watch.image()) |image| frame = frameOf(image, .normal);
+            if (frame) |found| {
+                // What lies over the window hides it from the screen it is matched against.
+                var covering: std.ArrayList(box.Box) = .empty;
+                covering.append(scratch, windows.items[0]) catch return null;
+                for (spot.views[index + 1 ..]) |above| covering.append(scratch, relative(above.rect, origin)) catch return null;
+                placement = self.placementOf(scratch, view, found, relative(view.content, origin), watch.changed(), screen, hole, covering.items);
+            }
             watched.append(scratch, watch) catch return null;
         }
-        layers.append(scratch, .{ .rect = relative(view.rect, origin), .content = relative(view.content, origin), .frame = frame }) catch return null;
+        layers.append(scratch, .{ .rect = relative(view.rect, origin), .content = relative(view.content, origin), .frame = frame, .placement = placement }) catch return null;
     }
     for (spot.views) |view| {
         if (view.below or !relative(view.rect, origin).meets(hidden)) continue;
@@ -627,6 +654,38 @@ fn compose(self: *Tracker, spot: Spot, screen: Screen, span: blur.Span, hole: bl
     const unfillable = if (std.meta.eql(hole, self.unfillable_hole)) self.unfillable else 0;
     const wanted = outOfSight(filled.unknown, unfillable, hole.width * hole.height, replaced);
     return .{ .changed = filled.changed, .recapture = wanted and !clean and self.recaptures.ask(self.now(), replaced) };
+}
+
+/// Where the content of `view`, at `content`, lies in `frame`, its capture.
+/// It is looked for again once either changes size, and while it was only
+/// guessed, each time the window changes.
+fn placementOf(self: *Tracker, scratch: Allocator, view: *const View, frame: blur.Frame, content: box.Box, changed: bool, screen: Screen, hole: blur.Span, covering: []const box.Box) scene.Placement {
+    const sizes: [2]usize = .{ frame.width, frame.height };
+    const spans: [2]i32 = .{ content.width, content.height };
+    var kept: ?*Placed = null;
+    for (self.placements.items) |*placed| {
+        if (std.mem.eql(u8, placed.named(), view.named())) kept = placed;
+    }
+    if (kept) |placed| {
+        const same = std.mem.eql(usize, &placed.frame, &sizes) and std.mem.eql(i32, &placed.content, &spans);
+        if (same and (placed.located.matched or !changed)) return placed.located.placement;
+    }
+
+    const output_scale = @as(f64, @floatFromInt(screen.factor)) / @max(screen.block[0], 1e-6);
+    const located = scene.locate(scratch, frame, content, output_scale, self.reference.?, .{ .block = screen.block }, hole, covering);
+    const placed = kept orelse blk: {
+        if (self.placements.items.len >= placed_kept) _ = self.placements.orderedRemove(0);
+        const slot = self.placements.addOne(self.gpa) catch return located.placement;
+        slot.* = .{ .frame = sizes, .content = spans, .located = located };
+        const name = view.named();
+        @memcpy(slot.identifier[0..name.len], name);
+        slot.identifier_len = name.len;
+        break :blk slot;
+    };
+    placed.frame = sizes;
+    placed.content = spans;
+    placed.located = located;
+    return located.placement;
 }
 
 /// Whether ground out of sight is worth a look with the window hidden: a
