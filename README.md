@@ -1,0 +1,1 @@
+**swayblur** is a Zig library that adds static blur support to applications that exist in a window manager which has no protocol for blurring, such as Sway. It was made to be used in applications that don't run any background services.
