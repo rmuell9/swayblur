@@ -258,25 +258,33 @@ pub const Seen = struct {
 pub fn learn(ground: Ground, image: blur.Image, span: Span, hole: ?Span, grid: Grid, windows: []const box.Box) Seen {
     @setRuntimeSafety(checked);
     var seen: Seen = .{};
+    const end = span.x + span.width;
     for (span.y..span.y + span.height) |y| {
-        next: for (span.x..span.x + span.width) |x| {
-            if (hole) |hidden| if (hidden.holds(x, y)) continue;
-            for (windows) |rect| if (grid.meets(x, y, rect)) continue :next;
+        // The columns of the hole are passed over, not looked at one by one.
+        const hidden: [2]usize = if (hole) |found| hidden: {
+            if (found.width == 0 or y < found.y or y >= found.y + found.height) break :hidden .{ end, end };
+            const from = std.math.clamp(found.x, span.x, end);
+            break :hidden .{ from, std.math.clamp(found.x + found.width, from, end) };
+        } else .{ end, end };
+        for ([_][2]usize{ .{ span.x, hidden[0] }, .{ hidden[1], end } }) |part| {
+            next: for (part[0]..part[1]) |x| {
+                for (windows) |rect| if (grid.meets(x, y, rect)) continue :next;
 
-            const at = y * image.width + x;
-            const now = image.values[at * 3 ..][0..3];
-            const was = ground.values[at * 3 ..][0..3];
-            if (ground.known[at]) {
-                seen.compared += 1;
-                for (now, was) |after, before| {
-                    if (@abs(after - before) > stale_level) {
-                        seen.differing += 1;
-                        break;
+                const at = y * image.width + x;
+                const now = image.values[at * 3 ..][0..3];
+                const was = ground.values[at * 3 ..][0..3];
+                if (ground.known[at]) {
+                    seen.compared += 1;
+                    for (now, was) |after, before| {
+                        if (@abs(after - before) > stale_level) {
+                            seen.differing += 1;
+                            break;
+                        }
                     }
                 }
+                @memcpy(was, now);
+                ground.known[at] = true;
             }
-            @memcpy(was, now);
-            ground.known[at] = true;
         }
     }
     return seen;

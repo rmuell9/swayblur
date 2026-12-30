@@ -165,7 +165,25 @@ fn onFade(_: *c.Widget, _: *c.FrameClock, data: c.gpointer) callconv(.c) c.gbool
 
 fn mix(back: []u8, front: []const u8, progress: f64) void {
     const weight: f32 = @floatCast(progress);
-    for (back, front) |*into, toward| {
+    const lanes = std.simd.suggestVectorLength(f32) orelse 4;
+    const Floats = @Vector(lanes, f32);
+    const Bytes = @Vector(lanes, u8);
+    const weights: Floats = @splat(weight);
+    const half: Floats = @splat(0.5);
+
+    // Several bytes at a time. A blend lies between two bytes, so it is never
+    // below zero, and rounds as its whole part, plus one from a half up.
+    var at: usize = 0;
+    while (at + lanes <= back.len) : (at += lanes) {
+        const from: Floats = @floatFromInt(@as(Bytes, back[at..][0..lanes].*));
+        const to: Floats = @floatFromInt(@as(Bytes, front[at..][0..lanes].*));
+        const blend = from + (to - from) * weights;
+        const whole: Bytes = @intFromFloat(blend);
+        const rest = blend - @as(Floats, @floatFromInt(whole));
+        const up: Bytes = @intFromBool(rest >= half);
+        back[at..][0..lanes].* = whole + up;
+    }
+    for (back[at..], front[at..]) |*into, toward| {
         const from: f32 = @floatFromInt(into.*);
         const to: f32 = @floatFromInt(toward);
         into.* = @intFromFloat(@round(from + (to - from) * weight));
@@ -220,4 +238,29 @@ test "a mix moves each byte toward the newer picture by the fade's progress" {
     const front = [_]u8{ 255, 100, 0, 11 };
     mix(&back, &front, 0.25);
     try testing.expectEqualSlices(u8, &.{ 64, 100, 191, 10 }, &back);
+}
+
+test "a mix rounds every byte as rounding each blend by itself does" {
+    var random: std.Random.DefaultPrng = .init(0x313);
+    var back: [1003]u8 = undefined;
+    var front: [1003]u8 = undefined;
+    var wanted: [1003]u8 = undefined;
+    for (0..200) |round| {
+        random.random().bytes(&back);
+        random.random().bytes(&front);
+        // Halves land exactly between two bytes at these.
+        const progress: f64 = switch (round % 4) {
+            0 => 0.5,
+            1 => 0.25,
+            else => random.random().float(f64),
+        };
+        const weight: f32 = @floatCast(progress);
+        for (&wanted, back, front) |*into, from, to| {
+            const start: f32 = @floatFromInt(from);
+            const end: f32 = @floatFromInt(to);
+            into.* = @intFromFloat(@round(start + (end - start) * weight));
+        }
+        mix(&back, &front, progress);
+        try testing.expectEqualSlices(u8, &wanted, &back);
+    }
 }

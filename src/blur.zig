@@ -68,10 +68,12 @@ const Axis = struct {
         return if (self.descending) self.length - (block + 1) * self.run else block * self.run;
     }
 
-    fn blockOf(self: Axis, at: usize) ?usize {
-        const position = if (self.descending) self.length - 1 - at else at;
-        const found = position / self.run;
-        return if (found < self.blocks) found else null;
+    /// The pixels, from the first to past the last, of blocks `from` up to `to`.
+    fn cover(self: Axis, from: usize, to: usize) [2]usize {
+        return if (self.descending)
+            .{ self.length - to * self.run, self.length - from * self.run }
+        else
+            .{ from * self.run, to * self.run };
     }
 };
 
@@ -81,6 +83,11 @@ pub fn shrink(gpa: Allocator, frame: Frame, factor: usize) Allocator.Error!Image
 }
 
 /// Like shrink, but leaves the blocks in `skip` zero without reading them.
+///
+/// Each row of blocks is summed in two steps: the pixels of each column over
+/// the block's rows, a pass that runs along the frame's lines, then those
+/// column sums across each block. The sums are whole numbers, so the averages
+/// come out as when every pixel is added to its block one by one.
 pub fn shrinkAround(gpa: Allocator, frame: Frame, factor: usize, skip: ?Span) Allocator.Error!Image {
     @setRuntimeSafety(checked);
     const step = @max(factor, 1);
@@ -102,45 +109,151 @@ pub fn shrinkAround(gpa: Allocator, frame: Frame, factor: usize, skip: ?Span) Al
     const across = if (turned) rows.blocks else columns.blocks;
     const down = if (turned) columns.blocks else rows.blocks;
     const values = try gpa.alloc(f32, across * down * 3);
+    errdefer gpa.free(values);
     @memset(values, 0);
+
+    // One channel after another, each column's sum over the rows of a block.
+    const sums = try gpa.alloc(u32, frame.width * 3);
+    defer gpa.free(sums);
+    const sum: ColumnSums = .{
+        .high = sums[0..frame.width],
+        .green = sums[frame.width..][0..frame.width],
+        .low = sums[2 * frame.width ..][0..frame.width],
+    };
+    // Red is the third byte of a pixel, or the first in a swapped frame.
+    const reds = if (frame.swapped) sum.low else sum.high;
+    const blues = if (frame.swapped) sum.high else sum.low;
 
     const column_step = if (turned) across * 3 else 3;
     const row_step = if (turned) 3 else across * 3;
-    const red_shift: u5 = if (frame.swapped) 0 else 16;
-    const blue_shift: u5 = if (frame.swapped) 16 else 0;
+    // The pixel columns of every block, which lie side by side.
+    const used = columns.cover(0, columns.blocks);
 
-    for (0..frame.height) |at| {
-        const block_row = rows.blockOf(at) orelse continue;
-        const line: []align(1) const u32 = std.mem.bytesAsSlice(
-            u32,
-            frame.pixels[at * frame.stride ..][0 .. frame.width * 4],
-        );
+    for (0..rows.blocks) |block_row| {
+        const hole = holeOf(skip, turned, block_row, columns.blocks);
+        const hidden = if (hole[0] < hole[1]) columns.cover(hole[0], hole[1]) else [2]usize{ used[1], used[1] };
+        const parts = [2][2]usize{ .{ used[0], hidden[0] }, .{ hidden[1], used[1] } };
 
-        for (0..columns.blocks) |block_column| {
-            if (skip) |hole| {
-                const x = if (turned) block_row else block_column;
-                const y = if (turned) block_column else block_row;
-                if (hole.holds(x, y)) continue;
+        const top = rows.start(block_row);
+        var summed: usize = 0;
+        while (summed < rows.run) {
+            const count = @min(rows.run - summed, rows_per_sum);
+            for (top + summed..top + summed + count, 0..) |at, nth| {
+                const line: []align(1) const u32 = std.mem.bytesAsSlice(
+                    u32,
+                    frame.pixels[at * frame.stride ..][0 .. frame.width * 4],
+                );
+                for (parts) |part| {
+                    if (nth == 0) sum.set(line, part) else sum.add(line, part);
+                }
             }
-            var red: u32 = 0;
-            var green: u32 = 0;
-            var blue: u32 = 0;
-            for (line[columns.start(block_column)..][0..columns.run]) |value| {
-                red += (value >> red_shift) & 0xff;
-                green += (value >> 8) & 0xff;
-                blue += (value >> blue_shift) & 0xff;
-            }
+            summed += count;
 
-            const target = values[block_row * row_step + block_column * column_step ..][0..3];
-            target[0] += @floatFromInt(red);
-            target[1] += @floatFromInt(green);
-            target[2] += @floatFromInt(blue);
+            // The blocks lie side by side from the first used column, the
+            // last of them first when the columns run backwards.
+            const skipped = if (columns.descending)
+                [2]usize{ columns.blocks - hole[1], columns.blocks - hole[0] }
+            else
+                hole;
+            for ([_][2]usize{ .{ 0, skipped[0] }, .{ skipped[1], columns.blocks } }) |nths| {
+                for (nths[0]..nths[1]) |nth| {
+                    const block_column = if (columns.descending) columns.blocks - 1 - nth else nth;
+                    const first = used[0] + nth * columns.run;
+                    var red: u64 = 0;
+                    var green: u64 = 0;
+                    var blue: u64 = 0;
+                    for (first..first + columns.run) |column| {
+                        red += reds[column];
+                        green += sum.green[column];
+                        blue += blues[column];
+                    }
+
+                    const target = values[block_row * row_step + block_column * column_step ..][0..3];
+                    target[0] += @floatFromInt(red);
+                    target[1] += @floatFromInt(green);
+                    target[2] += @floatFromInt(blue);
+                }
+            }
         }
     }
 
-    const count: f32 = @floatFromInt(columns.run * rows.run);
-    for (values) |*value| value.* /= count;
+    divide(values, @floatFromInt(columns.run * rows.run));
     return .{ .width = across, .height = down, .values = values };
+}
+
+/// Rows added into the column sums at a time: at 255 a row they cannot overflow.
+const rows_per_sum = std.math.maxInt(u32) / 255;
+
+/// The sums of each column of pixels over rows, a channel at a time: `high`
+/// for the third byte of each pixel, `low` for the first.
+const ColumnSums = struct {
+    high: []u32,
+    green: []u32,
+    low: []u32,
+
+    const lanes = std.simd.suggestVectorLength(u32) orelse 4;
+    const Lane = @Vector(lanes, u32);
+
+    /// Starts the sums of the columns within `part` at `line`.
+    fn set(self: ColumnSums, line: []align(1) const u32, part: [2]usize) void {
+        self.sum(line, part, false);
+    }
+
+    /// Adds `line` to the sums of the columns within `part`.
+    fn add(self: ColumnSums, line: []align(1) const u32, part: [2]usize) void {
+        self.sum(line, part, true);
+    }
+
+    inline fn sum(self: ColumnSums, line: []align(1) const u32, part: [2]usize, comptime adding: bool) void {
+        @setRuntimeSafety(checked);
+        const from, const to = part;
+        const byte: Lane = @splat(0xff);
+
+        var at = from;
+        while (at + lanes <= to) : (at += lanes) {
+            const value: Lane = line[at..][0..lanes].*;
+            const high = (value >> @splat(16)) & byte;
+            const green = (value >> @splat(8)) & byte;
+            const low = value & byte;
+            const highs = self.high[at..][0..lanes];
+            const greens = self.green[at..][0..lanes];
+            const lows = self.low[at..][0..lanes];
+            if (adding) {
+                highs.* = @as(Lane, highs.*) + high;
+                greens.* = @as(Lane, greens.*) + green;
+                lows.* = @as(Lane, lows.*) + low;
+            } else {
+                highs.* = high;
+                greens.* = green;
+                lows.* = low;
+            }
+        }
+        for (line[at..to], self.high[at..to], self.green[at..to], self.low[at..to]) |value, *high, *green, *low| {
+            if (adding) {
+                high.* += (value >> 16) & 0xff;
+                green.* += (value >> 8) & 0xff;
+                low.* += value & 0xff;
+            } else {
+                high.* = (value >> 16) & 0xff;
+                green.* = (value >> 8) & 0xff;
+                low.* = value & 0xff;
+            }
+        }
+    }
+};
+
+/// The block columns, from the first to past the last, that `skip` holds in
+/// `block_row`; empty when it holds none there.
+fn holeOf(skip: ?Span, turned: bool, block_row: usize, blocks: usize) [2]usize {
+    const hole = skip orelse return .{ 0, 0 };
+    // On a turned output a frame's rows run across the image and its columns down.
+    const row_from, const row_span, const column_from, const column_span = if (turned)
+        .{ hole.x, hole.width, hole.y, hole.height }
+    else
+        .{ hole.y, hole.height, hole.x, hole.width };
+    if (block_row < row_from or block_row >= row_from + row_span) return .{ 0, 0 };
+    const from = @min(column_from, blocks);
+    return .{ from, @max(@min(column_from + column_span, blocks), from) };
 }
 
 /// Blurs `image` in place; at its edges the edge pixels repeat.
@@ -191,7 +304,7 @@ fn packInto(image: Image, from: [2]usize, into: Span, out: []u8, out_width: usiz
     for (0..into.height) |row| {
         const source = image.values[((from[1] + row) * image.width + from[0]) * 3 ..][0 .. into.width * 3];
         const target = out[((into.y + row) * out_width + into.x) * 3 ..][0 .. into.width * 3];
-        for (target, source) |*byte, value| byte.* = toByte(value);
+        toBytes(source, target);
     }
 }
 
@@ -199,21 +312,75 @@ fn toByte(value: f32) u8 {
     return @intFromFloat(std.math.clamp(@round(value), 0, 255));
 }
 
+/// `toByte` of each of `values`, several at a time. Clamped first, a value
+/// rounds as its whole part, plus one when the rest is a half or more.
+fn toBytes(values: []const f32, out: []u8) void {
+    @setRuntimeSafety(checked);
+    const lowest: Floats = @splat(0);
+    const highest: Floats = @splat(255);
+    const half: Floats = @splat(0.5);
+    var at: usize = 0;
+    while (at + float_lanes <= values.len) : (at += float_lanes) {
+        const value: Floats = values[at..][0..float_lanes].*;
+        const clamped = @max(lowest, @min(value, highest));
+        const whole: @Vector(float_lanes, i32) = @intFromFloat(clamped);
+        const rest = clamped - @as(Floats, @floatFromInt(whole));
+        const up: @Vector(float_lanes, i32) = @intFromBool(rest >= half);
+        const bytes: @Vector(float_lanes, u8) = @intCast(whole + up);
+        out[at..][0..float_lanes].* = bytes;
+    }
+    for (values[at..], out[at..]) |value, *byte| byte.* = toByte(value);
+}
+
 fn horizontal(line: []f32, padded: []f32) void {
     @setRuntimeSafety(checked);
     const last = line.len / 3 - 1;
-    for (0..padded.len / 3) |at| {
-        const from = @min(at -| reach, last);
-        padded[at * 3 ..][0..3].* = line[from * 3 ..][0..3].*;
-    }
+    // The line, with its first pixel repeated before it and its last after.
+    for (0..reach) |at| padded[at * 3 ..][0..3].* = line[0..3].*;
+    @memcpy(padded[reach * 3 ..][0..line.len], line);
+    for (reach + last + 1..padded.len / 3) |at| padded[at * 3 ..][0..3].* = line[last * 3 ..][0..3].*;
 
-    var sum: Rgb = @splat(0);
-    for (0..box_width) |at| sum += pixel(padded, at);
+    // Each channel keeps a running sum of its own, as a vector of three would;
+    // the sums become averages afterwards, several at a time.
+    var red: f32 = 0;
+    var green: f32 = 0;
+    var blue: f32 = 0;
+    for (0..box_width) |at| {
+        red += padded[at * 3];
+        green += padded[at * 3 + 1];
+        blue += padded[at * 3 + 2];
+    }
 
     for (0..last + 1) |at| {
-        line[at * 3 ..][0..3].* = sum / @as(Rgb, @splat(box_width));
-        sum += pixel(padded, at + box_width) - pixel(padded, at);
+        line[at * 3 ..][0..3].* = .{ red, green, blue };
+        const entering = padded[(at + box_width) * 3 ..][0..3];
+        const leaving = padded[at * 3 ..][0..3];
+        red += entering[0] - leaving[0];
+        green += entering[1] - leaving[1];
+        blue += entering[2] - leaving[2];
     }
+    toAverages(line);
+}
+
+const float_lanes = std.simd.suggestVectorLength(f32) orelse 4;
+const Floats = @Vector(float_lanes, f32);
+const widths: Floats = @splat(box_width);
+
+/// Turns each sum in `sums` into the average over the box.
+fn toAverages(sums: []f32) void {
+    divide(sums, box_width);
+}
+
+/// Divides each of `values` by `divisor`, several at a time.
+fn divide(values: []f32, divisor: f32) void {
+    @setRuntimeSafety(checked);
+    const divisors: Floats = @splat(divisor);
+    var at: usize = 0;
+    while (at + float_lanes <= values.len) : (at += float_lanes) {
+        const chunk = values[at..][0..float_lanes];
+        chunk.* = @as(Floats, chunk.*) / divisors;
+    }
+    for (values[at..]) |*value| value.* /= divisor;
 }
 
 fn pixel(values: []const f32, at: usize) Rgb {
@@ -235,7 +402,13 @@ fn vertical(source: []const f32, target: []f32, running: []f32, row_len: usize, 
         const leaving = source[(row -| reach) * row_len ..][0..row_len];
         const out = target[row * row_len ..][0..row_len];
 
-        for (out, running, entering, leaving) |*value, *sum, in, gone| {
+        var at: usize = 0;
+        while (at + float_lanes <= row_len) : (at += float_lanes) {
+            const sum = running[at..][0..float_lanes];
+            out[at..][0..float_lanes].* = @as(Floats, sum.*) / widths;
+            sum.* = @as(Floats, sum.*) + (@as(Floats, entering[at..][0..float_lanes].*) - @as(Floats, leaving[at..][0..float_lanes].*));
+        }
+        for (out[at..], running[at..], entering[at..], leaving[at..]) |*value, *sum, in, gone| {
             value.* = sum.* / box_width;
             sum.* += in - gone;
         }
@@ -244,8 +417,7 @@ fn vertical(source: []const f32, target: []f32, running: []f32, row_len: usize, 
 
 /// Packs all of `image` into `out` as 8-bit RGB.
 pub fn pack(image: Image, out: []u8) void {
-    @setRuntimeSafety(checked);
-    for (out, image.values) |*byte, value| byte.* = toByte(value);
+    toBytes(image.values, out);
 }
 
 /// How far, in blocks, a change reaches through the blur.
@@ -360,19 +532,25 @@ pub fn mend(gpa: Allocator, reference: Image, current: Image, at: [2]usize, hole
     var low: [2]usize = .{ std.math.maxInt(usize), std.math.maxInt(usize) };
     var high: [2]usize = .{ 0, 0 };
     for (0..seen.height) |row| {
-        for (0..seen.width) |column| {
-            const x = seen.x + column;
-            const y = seen.y + row;
-            if (inner.holds(x, y)) continue;
-            const target = reference.values[(y * reference.width + x) * 3 ..][0..3];
-            const source = current.values[(row * current.width + column) * 3 ..][0..3];
-            const old: Rgb = target.*;
-            const new: Rgb = source.*;
-            if (@reduce(.Max, @abs(new - old)) > 0.01) {
-                low = .{ @min(low[0], x), @min(low[1], y) };
-                high = .{ @max(high[0], x), @max(high[1], y) };
+        const y = seen.y + row;
+        // The columns of the hole are passed over, not looked at one by one.
+        const hidden: [2]usize = if (inner.width > 0 and y >= inner.y and y < inner.y + inner.height)
+            .{ inner.x - seen.x, inner.x + inner.width - seen.x }
+        else
+            .{ seen.width, seen.width };
+        for ([_][2]usize{ .{ 0, hidden[0] }, .{ hidden[1], seen.width } }) |part| {
+            for (part[0]..part[1]) |column| {
+                const x = seen.x + column;
+                const target = reference.values[(y * reference.width + x) * 3 ..][0..3];
+                const source = current.values[(row * current.width + column) * 3 ..][0..3];
+                const old: Rgb = target.*;
+                const new: Rgb = source.*;
+                if (@reduce(.Max, @abs(new - old)) > 0.01) {
+                    low = .{ @min(low[0], x), @min(low[1], y) };
+                    high = .{ @max(high[0], x), @max(high[1], y) };
+                }
+                target.* = new;
             }
-            target.* = new;
         }
     }
     if (low[0] <= high[0]) changed = changed.unite(.{
@@ -423,6 +601,8 @@ fn fill(reference: Image, inner: Span, edges: *const [4]Edge, kind: Hole) bool {
         counted += edge.shift.len;
     }
     if (counted == 0) return false;
+    // With nothing changed along the edges, a known hole would stay as it is.
+    if (kind == .known and change == 0) return false;
 
     const fade: f32 = switch (kind) {
         .known => fade_rate * @min(change / @as(f32, @floatFromInt(counted)) / fade_level, 1),
@@ -667,6 +847,86 @@ test "an unknown hole is filled from its edges, nearer edges weighing more" {
     try testing.expect(red(reference, 3) < 20);
     try testing.expect(red(reference, 20) > 180);
     for (3..21) |x| try testing.expect(red(reference, x) <= red(reference, x + 1));
+}
+
+/// Each block's average, its pixels added one by one, as the shrink defines it.
+fn shrunkOneByOne(gpa: Allocator, frame: Frame, factor: usize, skip: ?Span) Allocator.Error![]f32 {
+    const step = @max(factor, 1);
+    const turned = frame.quarters % 2 == 1;
+    const columns: Axis = .of(frame.width, step, switch (frame.quarters) {
+        0 => frame.flipped,
+        1 => false,
+        2 => !frame.flipped,
+        3 => true,
+    });
+    const rows: Axis = .of(frame.height, step, frame.inverted != switch (frame.quarters) {
+        0 => false,
+        1 => !frame.flipped,
+        2 => true,
+        3 => frame.flipped,
+    });
+    const across = if (turned) rows.blocks else columns.blocks;
+    const values = try gpa.alloc(f32, rows.blocks * columns.blocks * 3);
+    @memset(values, 0);
+    for (0..rows.blocks) |block_row| {
+        for (0..columns.blocks) |block_column| {
+            const x = if (turned) block_row else block_column;
+            const y = if (turned) block_column else block_row;
+            if (skip) |hole| if (hole.holds(x, y)) continue;
+            const target = values[(y * across + x) * 3 ..][0..3];
+            for (0..rows.run) |row| {
+                for (0..columns.run) |column| {
+                    const at = (rows.start(block_row) + row) * frame.stride + (columns.start(block_column) + column) * 4;
+                    const value = std.mem.readInt(u32, frame.pixels[at..][0..4], .little);
+                    const red: u5 = if (frame.swapped) 0 else 16;
+                    target[0] += @floatFromInt((value >> red) & 0xff);
+                    target[1] += @floatFromInt((value >> 8) & 0xff);
+                    target[2] += @floatFromInt((value >> (16 - red)) & 0xff);
+                }
+            }
+        }
+    }
+    const count: f32 = @floatFromInt(columns.run * rows.run);
+    for (values) |*value| value.* /= count;
+    return values;
+}
+
+test "a shrink gives each block what adding its pixels one by one gives, however the frame lies" {
+    const gpa = testing.allocator;
+    var random: std.Random.DefaultPrng = .init(0x5124);
+    for (0..400) |round| {
+        const width = 1 + random.random().uintLessThan(usize, 40);
+        const height = 1 + random.random().uintLessThan(usize, 30);
+        const stride = (width + random.random().uintLessThan(usize, 3)) * 4;
+        const pixels = try gpa.alloc(u8, stride * height);
+        defer gpa.free(pixels);
+        random.random().bytes(pixels);
+
+        const frame: Frame = .{
+            .pixels = pixels,
+            .width = width,
+            .height = height,
+            .stride = stride,
+            .swapped = random.random().boolean(),
+            .inverted = random.random().boolean(),
+            .quarters = @intCast(round % 4),
+            .flipped = random.random().boolean(),
+        };
+        const factor = random.random().uintLessThan(usize, 7);
+        const skip: ?Span = if (round % 3 == 0) null else .{
+            .x = random.random().uintLessThan(usize, 12),
+            .y = random.random().uintLessThan(usize, 12),
+            .width = random.random().uintLessThan(usize, 12),
+            .height = random.random().uintLessThan(usize, 12),
+        };
+
+        const wanted = try shrunkOneByOne(gpa, frame, factor, skip);
+        defer gpa.free(wanted);
+        const image = try shrinkAround(gpa, frame, factor, skip);
+        defer image.deinit(gpa);
+        try testing.expectEqual(wanted.len, image.values.len);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wanted), std.mem.sliceAsBytes(image.values));
+    }
 }
 
 test "a shrink around a hole reads every block but those in it" {
